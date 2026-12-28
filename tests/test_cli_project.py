@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from input_automation import __version__
 from input_automation.cli import app
 from input_automation.project import (
     Block,
@@ -72,7 +73,7 @@ class TestProjectVersion:
     def test_version(self) -> None:
         result = runner.invoke(app, ["--version"])
         assert result.exit_code == 0, result.output
-        assert "input-automation 0.1.0" in result.output
+        assert f"input-automation {__version__}" in result.output
 
 
 class TestProjectNew:

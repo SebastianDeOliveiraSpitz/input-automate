@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "input-automation"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Automate inputs on Linux (Wayland) with PLC-style function block diagrams"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -31,6 +31,9 @@ dev = [
 
 [project.scripts]
 input-automation = "input_automation.cli:app"
+
+[tool.setuptools.dynamic]
+version = { attr = "input_automation.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
