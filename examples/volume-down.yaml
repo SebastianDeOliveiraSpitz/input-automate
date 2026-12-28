@@ -1,0 +1,16 @@
+# F10 lowers the volume by three steps.
+#
+# The TP timer turns a key press into a pulse of 0.5 s. Meanwhile the clock
+# taps the volume key every 0.2 s: at 0.0, 0.2 and 0.4 s.
+#
+#   input-automation project run examples/volume-down.yaml --forever --evdev --uinput
+name: volume-down
+blocks:
+  - { id: f10, type: INPUT, parameters: { CODE: KEY_F10 }, position: [40, 40] }
+  - { id: burst, type: TP, parameters: { PT: 0.5 }, position: [260, 40] }
+  - { id: taps, type: CLK, parameters: { PERIOD: 0.2, "ON": 0.1 }, position: [480, 40] }
+  - { id: volume, type: OUTPUT, parameters: { CODE: KEY_VOLUMEDOWN }, position: [700, 40] }
+wires:
+  - { src_block: f10, src_pin: Q, dst_block: burst, dst_pin: IN }
+  - { src_block: burst, src_pin: Q, dst_block: taps, dst_pin: IN }
+  - { src_block: taps, src_pin: Q, dst_block: volume, dst_pin: Q }

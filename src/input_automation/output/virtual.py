@@ -41,7 +41,7 @@ class UinputBackend(Protocol):
 class RecordingBackend:
     """Records every emit() instead of sending events to the kernel.
 
-    Used for ``--dry-run`` and tests; also handy to inspect what a macro
+    Used for tests; also handy to inspect what a program
     would send without touching real input.
     """
 

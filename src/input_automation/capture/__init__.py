@@ -1,1 +1,1 @@
-"""Screen capture: continuous frames for visual macro triggers."""
+"""Screen capture: frames for the blocks that watch the screen."""

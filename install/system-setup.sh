@@ -59,7 +59,7 @@ elif dnf -q list pipewire-gstreamer >/dev/null 2>&1; then
 elif dnf -q list gstreamer1-plugin-pipewire >/dev/null 2>&1; then
   PIPEWIRE_GST=gstreamer1-plugin-pipewire
 else
-  echo "warning: no pipewire GStreamer package in dnf repos — mutter/portal capture falls back to the mock backend"
+  echo "warning: no pipewire GStreamer package in dnf repos — screen capture will not work"
 fi
 if [[ -n "${PIPEWIRE_GST}" ]]; then
   CAPTURE_DEPS+=("${PIPEWIRE_GST}")

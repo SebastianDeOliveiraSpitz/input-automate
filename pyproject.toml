@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "input-automation"
 version = "0.1.1"
-description = "Automate inputs on Linux (Wayland) with device- and vision-driven macros"
+description = "Automate inputs on Linux (Wayland) with PLC-style function block diagrams"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
