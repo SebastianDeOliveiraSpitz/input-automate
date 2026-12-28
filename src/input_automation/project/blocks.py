@@ -14,7 +14,9 @@ class Block(BaseModel):
 
     ``type`` names a block kind known to the engine's block registry
     (e.g. ``AND``, ``TON``). ``pins`` declares the instance's pin interface;
-    ``parameters`` holds configuration constants such as a timer's preset.
+    ``parameters`` holds values for input pins, such as a timer's preset, and
+    wins over a pin's ``default``. ``position`` is where the editor draws the
+    block; without it the editor picks a place.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -23,6 +25,7 @@ class Block(BaseModel):
     type: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     pins: list[Pin] = Field(default_factory=list)
     parameters: dict[str, Any] = Field(default_factory=dict)
+    position: tuple[float, float] | None = None
 
     @model_validator(mode="after")
     def _unique_pin_names(self) -> Self:

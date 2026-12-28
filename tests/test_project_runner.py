@@ -271,3 +271,43 @@ def test_run_with_mock_io_providers() -> None:
     assert results["in1"] == {"Q": False, "VALUE": 0}
     assert results["a1"] == {"Q": False}
     assert ((ecodes.EV_KEY, ecodes.KEY_A), 0, True) in outputs.device_events("out-kb")
+
+
+def test_parameters_win_over_pin_defaults() -> None:
+    project = Project(
+        name="p",
+        blocks=[
+            SchemaBlock(
+                id="t",
+                type="TON",
+                pins=[_schema_pin("PT", INPUT, FLOAT, default=1.0)],
+                parameters={"PT": 5.0},
+            )
+        ],
+    )
+    assert build_graph(project).block("t").input("PT").value == 5.0
+
+
+def test_unknown_parameter_is_reported() -> None:
+    block = SchemaBlock(id="t", type="TON", parameters={"PRESET": 5.0})
+    project = Project(name="p", blocks=[block])
+    with pytest.raises(ProjectRunError, match="unknown parameter 'PRESET'.*IN, PT, DT"):
+        build_graph(project)
+
+
+def test_simulated_time_advances_by_the_cycle_time() -> None:
+    project = Project(
+        name="p",
+        blocks=[
+            SchemaBlock(id="on", type="NOT", pins=[_schema_pin("Q", OUTPUT, BOOL)]),
+            SchemaBlock(
+                id="t",
+                type="TON",
+                pins=[_schema_pin("IN", INPUT, BOOL)],
+                parameters={"PT": 1.0},
+            ),
+        ],
+        wires=[Wire(src_block="on", src_pin="Q", dst_block="t", dst_pin="IN")],
+    )
+    assert run_project(project, cycles=9, cycle_time_s=0.1)["t"]["Q"] is False
+    assert run_project(project, cycles=11, cycle_time_s=0.1)["t"]["Q"] is True

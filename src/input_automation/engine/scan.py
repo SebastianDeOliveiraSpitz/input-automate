@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 InputReader = Callable[[WireGraph], None]
 OutputWriter = Callable[[WireGraph], None]
 
+DEFAULT_CYCLE_TIME_S = 0.02
+
 TIME_PIN = "DT"  # input pin through which timer blocks receive the elapsed time
 
 _Step = tuple[Block, list[tuple[Pin, Pin]]]  # block, then (source, destination) pins
@@ -47,7 +49,7 @@ class ScanExecutor:
     def __init__(
         self,
         graph: WireGraph,
-        cycle_time_s: float = 0.02,
+        cycle_time_s: float = DEFAULT_CYCLE_TIME_S,
         *,
         read_inputs: InputReader | None = None,
         write_outputs: OutputWriter | None = None,
