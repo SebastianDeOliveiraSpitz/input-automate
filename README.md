@@ -28,6 +28,13 @@ pipx install --system-site-packages .
 GStreamer come from the system, not from PyPI. Everything else works without
 it. For development use `pipx install --system-site-packages -e .`.
 
+To update, run this in the project folder:
+
+```bash
+git pull
+pipx uninstall input-automation && pipx install --system-site-packages .
+```
+
 `system-setup.sh` can be run repeatedly. It adds your user to the `input`
 group, which lets **every program you run** read all input devices.
 
