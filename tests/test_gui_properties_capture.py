@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QComboBox, QPushButton
 
-from input_automation.gui.canvas import BlockCanvas, PropertiesPanel
+from input_automation.gui import BlockCanvas, PropertiesPanel
 
 CAPTURE_MODES = ("color", "threshold", "template", "bar")
 

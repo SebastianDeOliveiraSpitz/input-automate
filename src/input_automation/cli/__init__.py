@@ -516,7 +516,7 @@ def gui(
     path: Annotated[Path | None, typer.Argument(help="Project file to open.")] = None,
 ) -> None:
     """Open the SPS/PLC visual programming GUI (drag-and-drop canvas)."""
-    from input_automation.gui.canvas import run
+    from input_automation.gui.window import run
 
     run(path)
 

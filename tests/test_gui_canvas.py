@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
 )
 
-import input_automation.gui.canvas as canvas_module
 from input_automation.devices.discovery import DeviceInfo
 from input_automation.engine.block import Block
 from input_automation.engine.registry import default_registry
@@ -47,15 +46,13 @@ from input_automation.engine.wires import (
     WireGraph,
     WireTypeError,
 )
-from input_automation.gui.canvas import (
-    BLOCK_MIME,
-    BlockCanvas,
-    BlockPalette,
-    CanvasWindow,
-    PropertiesPanel,
-    canvas_to_project,
-)
+from input_automation.gui import properties, theme, window
+from input_automation.gui.canvas import BlockCanvas
+from input_automation.gui.documents import canvas_to_project
+from input_automation.gui.palette import BLOCK_MIME, BlockPalette
+from input_automation.gui.properties import PropertiesPanel
 from input_automation.gui.recording import InputRecorder
+from input_automation.gui.window import CanvasWindow
 from input_automation.project import save_project
 from input_automation.project.pins import PinDirection
 
@@ -91,7 +88,7 @@ class TestBlockPaletteTheme:
     def test_colors_derive_from_palette(self, qtbot) -> None:  # type: ignore[no-untyped-def]
         app = QApplication.instance()
         assert app is not None
-        pal = canvas_module._app_palette()
+        pal = theme.app_palette()
 
         palette = BlockPalette()
         qtbot.addWidget(palette)
@@ -131,13 +128,13 @@ class TestBlockPaletteTheme:
                 break
         assert header is not None
 
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "dark")
-        canvas_module.apply_theme(app, settings)
+        settings.setValue(theme.THEME_SETTING_KEY, "dark")
+        theme.apply_theme(app, settings)
         palette.refresh_theme()
         dark_bg = header.background().color()
 
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "light")
-        canvas_module.apply_theme(app, settings)
+        settings.setValue(theme.THEME_SETTING_KEY, "light")
+        theme.apply_theme(app, settings)
         palette.refresh_theme()
         light_bg = header.background().color()
 
@@ -152,17 +149,17 @@ class TestTheme:
         settings = QSettings(
             str(tmp_path / "gui.ini"), QSettings.Format.IniFormat
         )
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "dark")
-        theme = canvas_module.apply_theme(app, settings)
-        assert theme == "dark"
+        settings.setValue(theme.THEME_SETTING_KEY, "dark")
+        active = theme.apply_theme(app, settings)
+        assert active == "dark"
         palette = app.palette()
         assert (
             palette.color(QPalette.ColorRole.Window)
-            == canvas_module._DARK_PALETTE[QPalette.ColorRole.Window]
+            == theme.DARK_PALETTE[QPalette.ColorRole.Window]
         )
         assert (
             palette.color(QPalette.ColorRole.Base)
-            == canvas_module._DARK_PALETTE[QPalette.ColorRole.Base]
+            == theme.DARK_PALETTE[QPalette.ColorRole.Base]
         )
 
     def test_apply_theme_light_resets_palette(self, qtbot, tmp_path) -> None:
@@ -171,11 +168,11 @@ class TestTheme:
         settings = QSettings(
             str(tmp_path / "gui.ini"), QSettings.Format.IniFormat
         )
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "dark")
-        canvas_module.apply_theme(app, settings)
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "light")
-        theme = canvas_module.apply_theme(app, settings)
-        assert theme == "light"
+        settings.setValue(theme.THEME_SETTING_KEY, "dark")
+        theme.apply_theme(app, settings)
+        settings.setValue(theme.THEME_SETTING_KEY, "light")
+        active = theme.apply_theme(app, settings)
+        assert active == "light"
 
 
 class TestAdwaitaCanvasColors:
@@ -187,24 +184,24 @@ class TestAdwaitaCanvasColors:
     def test_colors_derive_from_palette(self, qtbot) -> None:  # type: ignore[no-untyped-def]
         app = QApplication.instance()
         assert app is not None
-        pal = canvas_module._app_palette()
-        assert canvas_module._body_background(pal) == pal.color(
+        pal = theme.app_palette()
+        assert theme.body_background(pal) == pal.color(
             QPalette.ColorRole.Base
         )
-        assert canvas_module._title_background(pal, False) == pal.color(
+        assert theme.title_background(pal, False) == pal.color(
             QPalette.ColorRole.Button
         )
-        assert canvas_module._title_background(pal, True) == pal.color(
+        assert theme.title_background(pal, True) == pal.color(
             QPalette.ColorRole.Button
         ).darker(115)
-        assert canvas_module._border_color(pal) == pal.color(QPalette.ColorRole.Mid)
-        assert canvas_module._pin_label_color(pal) == pal.color(
+        assert theme.border_color(pal) == pal.color(QPalette.ColorRole.Mid)
+        assert theme.pin_label_color(pal) == pal.color(
             QPalette.ColorRole.Text
         )
-        assert canvas_module._input_pin_color(pal) == pal.color(
+        assert theme.input_pin_color(pal) == pal.color(
             QPalette.ColorRole.Highlight
         )
-        assert canvas_module._output_pin_color(pal) == pal.color(
+        assert theme.output_pin_color(pal) == pal.color(
             QPalette.ColorRole.Mid
         )
 
@@ -219,22 +216,22 @@ class TestAdwaitaCanvasColors:
         canvas.add_block("AND", "a2")
         canvas.add_wire("a1", "Q", "a2", "IN1")
 
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "dark")
-        canvas_module.apply_theme(app, settings)
-        dark_pal = canvas_module._app_palette()
+        settings.setValue(theme.THEME_SETTING_KEY, "dark")
+        theme.apply_theme(app, settings)
+        dark_pal = theme.app_palette()
 
-        settings.setValue(canvas_module.THEME_SETTING_KEY, "light")
-        canvas_module.apply_theme(app, settings)
-        light_pal = canvas_module._app_palette()
+        settings.setValue(theme.THEME_SETTING_KEY, "light")
+        theme.apply_theme(app, settings)
+        light_pal = theme.app_palette()
 
         # Base / Button clearly differ between Adwaita dark and light.
         assert dark_pal.color(QPalette.ColorRole.Base) != light_pal.color(
             QPalette.ColorRole.Base
         )
-        assert canvas_module._body_background(dark_pal) != canvas_module._body_background(
+        assert theme.body_background(dark_pal) != theme.body_background(
             light_pal
         )
-        assert canvas_module._title_background(dark_pal, False) != canvas_module._title_background(
+        assert theme.title_background(dark_pal, False) != theme.title_background(
             light_pal, False
         )
 
@@ -1029,7 +1026,7 @@ class TestRunStop:
                     btn_block.output("Q").set(True)
                     btn_block.output("VALUE").set(1)
 
-        monkeypatch.setattr(canvas_module, "EvdevInputProvider", lambda: _FakeEvdev())
+        monkeypatch.setattr(window, "EvdevInputProvider", lambda: _FakeEvdev())
 
         win._run_action.trigger()
         assert win._executor is not None
@@ -1081,7 +1078,7 @@ class TestRunStop:
             "CaptureInputProvider",
             "UinputOutputProvider",
         ):
-            monkeypatch.setattr(canvas_module, name, lambda: _FakeProvider())
+            monkeypatch.setattr(window, name, lambda: _FakeProvider())
 
         win._run_action.trigger()
         assert win._executor is not None
@@ -1146,12 +1143,12 @@ class TestProjectSaveOpen:
         return QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)
 
     def test_project_name_from_stem(self) -> None:
-        from input_automation.gui.canvas import _project_name
+        from input_automation.gui.documents import project_name
 
-        assert _project_name("my demo v2") == "my_demo_v2"
-        assert _project_name("123") == "123"
-        assert _project_name("-leading") == "leading"
-        assert _project_name("") == "project"
+        assert project_name("my demo v2") == "my_demo_v2"
+        assert project_name("123") == "123"
+        assert project_name("-leading") == "leading"
+        assert project_name("") == "project"
 
     def test_canvas_to_project_round_trip(self, qtbot, tmp_path) -> None:  # type: ignore[no-untyped-def]
         win = CanvasWindow(settings=self.settings(tmp_path))
@@ -1503,10 +1500,10 @@ class TestInputConfig:
         recorder_cls: type[QObject] | None = None,
     ) -> PropertiesPanel:
         monkeypatch.setattr(
-            canvas_module, "list_devices", lambda: devices or []
+            properties, "list_devices", lambda: devices or []
         )
         if recorder_cls is not None:
-            monkeypatch.setattr(canvas_module, "InputRecorder", recorder_cls)
+            monkeypatch.setattr(properties, "InputRecorder", recorder_cls)
         canvas = BlockCanvas()
         qtbot.addWidget(canvas)
         canvas.add_block("INPUT", "i1")
@@ -1518,7 +1515,7 @@ class TestInputConfig:
     def test_non_input_block_has_no_device_picker(
         self, qtbot, monkeypatch
     ) -> None:  # type: ignore[no-untyped-def]
-        monkeypatch.setattr(canvas_module, "list_devices", lambda: [])
+        monkeypatch.setattr(properties, "list_devices", lambda: [])
         canvas = BlockCanvas()
         qtbot.addWidget(canvas)
         canvas.add_block("AND", "a")
@@ -1699,7 +1696,7 @@ class TestOutputConfig:
     def test_output_block_has_device_picker(self, qtbot, monkeypatch) -> None:
         panel = self._panel(qtbot, monkeypatch)
         assert panel._device_combo is not None
-        assert panel._device_combo.count() == len(canvas_module.OUTPUT_DEVICE_PRESETS)
+        assert panel._device_combo.count() == len(properties.OUTPUT_DEVICE_PRESETS)
         assert panel.findChildren(QPushButton) != []
 
     def test_output_device_picker_populated_from_presets(self, qtbot, monkeypatch) -> None:
@@ -1759,7 +1756,7 @@ class TestOutputConfig:
             def stop(self) -> None:
                 self.stopped = True
 
-        monkeypatch.setattr(canvas_module, "InputRecorder", _FakeRecorder)
+        monkeypatch.setattr(properties, "InputRecorder", _FakeRecorder)
         panel = self._panel(qtbot, monkeypatch)
         item = panel._block
         assert item is not None
