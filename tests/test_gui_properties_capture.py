@@ -35,9 +35,9 @@ def test_capture_properties_panel(qtbot) -> None:  # type: ignore[no-untyped-def
     ] == list(CAPTURE_MODES)
     assert panel._mode_combo.currentText() == "color"
 
-    # REGION has a Select region… button.
+    # REGION has a Select… button.
     assert any(
-        button.text() == "Select region…"
+        button.text() == "Select…"
         for button in panel.findChildren(QPushButton)
     )
 
@@ -73,9 +73,9 @@ def test_pixel_color_properties_panel(qtbot) -> None:  # type: ignore[no-untyped
     assert panel._editors["COLOR"][0].text() == "0,0,0"
     assert panel._editors["TOLERANCE"][0].value() == 40
 
-    # Pick pixel… button present for PIXEL COLOR blocks only.
+    # Pick Pixel… button present for PIXEL COLOR blocks only.
     assert any(
-        button.text() == "Pick pixel…"
+        button.text() == "Pick Pixel…"
         for button in panel.findChildren(QPushButton)
     )
 

@@ -8,10 +8,10 @@ from functools import partial
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QLocale, Qt, Signal
-from PySide6.QtGui import QDoubleValidator
+from PySide6.QtCore import QEvent, QLocale, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QDoubleValidator, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
-    QCheckBox,
+    QAbstractSpinBox,
     QComboBox,
     QCompleter,
     QDialog,
@@ -33,14 +33,24 @@ from PySide6.QtWidgets import (
 from input_automation.devices.discovery import DeviceInfo, list_devices
 from input_automation.engine.block import Block
 from input_automation.engine.registry import default_registry
-from input_automation.gui.descriptions import PIN_DESCRIPTIONS
-from input_automation.gui.items import BlockItem
+from input_automation.gui import icons
+from input_automation.gui.descriptions import (
+    BLOCK_DESCRIPTIONS,
+    BLOCK_GROUPS,
+    PIN_DESCRIPTIONS,
+    block_name,
+    block_style,
+    pin_title,
+)
+from input_automation.gui.items import BlockItem, paint_icon_tile
 from input_automation.gui.recording import InputRecorder
 from input_automation.gui.region_picker import (
     PixelPickerDialog,
     RegionPickerDialog,
     grab_behind,
 )
+from input_automation.gui.theme import colors
+from input_automation.gui.widgets import Switch, WheelGuard
 from input_automation.io.evdev import code_names
 from input_automation.io.uinput import DEFAULT_DEVICE
 from input_automation.project.pins import PinDType
@@ -62,6 +72,29 @@ CHOICES: dict[tuple[str, str], tuple[str, ...]] = {
 _Value = bool | int | float | str
 
 
+class _BlockIcon(QWidget):
+    """The icon of the selected block."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(40, 40)
+        self._type_name = ""
+
+    def set_type(self, type_name: str) -> None:
+        self._type_name = type_name
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        if not self._type_name:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hue = colors().hue(BLOCK_GROUPS[block_style(self._type_name).group])
+        paint_icon_tile(painter, QRectF(self.rect()), self._type_name, hue)
+        painter.end()
+
+
 class PropertiesPanel(QWidget):
     """Editable parameters for the single block currently selected on the canvas.
 
@@ -71,6 +104,8 @@ class PropertiesPanel(QWidget):
     """
 
     parametersChanged = Signal()
+    renameRequested = Signal(str, str)  # id of the block, wanted name
+    deleteRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -79,34 +114,104 @@ class PropertiesPanel(QWidget):
         self._recorder = InputRecorder(parent=self)
         self._record_slot: Callable[[str], None] | None = None
         self._fail_slot: Callable[[str], None] | None = None
+        self._recording = False
         self._forget_rows()
+        self._wheel_guard = WheelGuard(self)
+        self.setObjectName("sidebar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._title = QLabel("No block selected")
+        self._placeholder = QLabel("Select a block to change its settings")
+        self._placeholder.setProperty("kind", "dim")
+        self._placeholder.setWordWrap(True)
+        self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._placeholder.setMinimumHeight(160)
+        self._icon = _BlockIcon()
+        self._name = QLineEdit()
+        self._name.setObjectName("blockName")
+        self._name.setToolTip("Name of the block: letters, digits and spaces")
+        self._name.setAccessibleName("Block name")
+        self._name.editingFinished.connect(self._rename)
+        self._kind = QLabel()
+        self._kind.setProperty("kind", "caption")
+        self._kind.setIndent(6)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(self._name)
+        names.addWidget(self._kind)
+        self._head = QWidget()
+        head = QHBoxLayout(self._head)
+        head.setContentsMargins(0, 0, 0, 0)
+        head.addWidget(self._icon)
+        head.addLayout(names, 1)
+        self._about = QLabel()
+        self._about.setProperty("kind", "dim")
+        self._about.setWordWrap(True)
+        self._delete = QPushButton("Delete Block")
+        self._delete.setProperty("kind", "destructive")
+        self._delete.setToolTip("Remove this block and its wires (Del)")
+        self._delete.clicked.connect(self.deleteRequested)
+
         self._form = QFormLayout()
+        self._form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        self._form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self._form.setVerticalSpacing(6)
 
         # Scrollable container: the panel never stretches the dock beyond its
         # content and fits in limited vertical space (issue #14).
         container = QWidget()
+        container.setObjectName("sidebarContent")
         container_layout = QVBoxLayout(container)
-        container_layout.setContentsMargins(6, 6, 6, 6)
-        container_layout.addWidget(self._title)
+        container_layout.setContentsMargins(14, 14, 14, 14)
+        container_layout.setSpacing(12)
+        container_layout.addWidget(self._placeholder)
+        container_layout.addWidget(self._head)
+        container_layout.addWidget(self._about)
         container_layout.addLayout(self._form)
+        container_layout.addWidget(self._delete)
         container_layout.addStretch(1)
 
         self._scroll = QScrollArea()
         self._scroll.setWidget(container)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self._scroll)
+        self._rebuild()
 
     def set_block(self, block: BlockItem | None) -> None:
+        self._recording = False
         self._recorder.stop()
         self._disconnect_recorder()
         self._block = block
         self._rebuild()
+
+    def _rename(self) -> None:
+        block = self._block
+        if block is not None and self._name.isModified():
+            self._name.setModified(False)
+            self.renameRequested.emit(block.block_id, self._name.text())
+            self._show_name()  # as it is now, also after a refusal
+
+    def _show_name(self) -> None:
+        if self._block is not None:
+            self._name.setText(block_name(self._block.type_name, self._block.block_id))
+
+    def refresh_theme(self) -> None:
+        self._icon.update()
+        self._rebuild()
+
+    def event(self, event: QEvent) -> bool:
+        # The key being recorded must not trigger a shortcut of the window.
+        if event.type() == QEvent.Type.ShortcutOverride and self._recording:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def _recording_done(self) -> None:
+        self._recording = False
 
     def stop_recording(self) -> None:
         """Close the input devices if a recording is still waiting."""
@@ -134,10 +239,15 @@ class PropertiesPanel(QWidget):
             self._form.removeRow(0)
         self._forget_rows()
         block = self._block
+        self._placeholder.setVisible(block is None)
+        for widget in (self._head, self._about, self._delete):
+            widget.setVisible(block is not None)
         if block is None:
-            self._title.setText("No block selected")
             return
-        self._title.setText(f"{block.type_name}  ·  {block.block_id}")
+        self._icon.set_type(block.type_name)
+        self._show_name()
+        self._kind.setText(f"{block_style(block.type_name).title} · {block.type_name}")
+        self._about.setText(BLOCK_DESCRIPTIONS.get(block.type_name, ""))
         template = default_registry.create(block.type_name, block.block_id)
         if block.type_name == "CAPTURE":
             self._mode_combo = self._add_choice_row(template, "MODE")
@@ -154,7 +264,7 @@ class PropertiesPanel(QWidget):
             self._show_only_in_template_mode(self._reference_row, self._reference_edit)
         elif block.type_name == "PIXEL_COLOR":
             self._add_editor_rows(template, *template.inputs)
-            button = QPushButton("Pick pixel…")
+            button = QPushButton("Pick Pixel…")
             button.setToolTip("Click a pixel on the screen to fill in X, Y and COLOR")
             button.clicked.connect(self._pick_pixel)
             self._form.addRow(button)
@@ -165,6 +275,17 @@ class PropertiesPanel(QWidget):
             self._attach_code_completer()
         else:
             self._add_editor_rows(template, *template.inputs)
+        for kind in (QComboBox, QAbstractSpinBox):
+            for editor in self.findChildren(kind):
+                editor.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                editor.installEventFilter(self._wheel_guard)
+
+    def _label(self, pin_name: str) -> QLabel:
+        assert self._block is not None
+        label = QLabel(pin_title(self._block.type_name, pin_name))
+        label.setProperty("kind", "caption")
+        label.setToolTip(PIN_DESCRIPTIONS.get(pin_name, pin_name))
+        return label
 
     def _parameter(self, name: str, default: object = "") -> object:
         assert self._block is not None
@@ -181,7 +302,7 @@ class PropertiesPanel(QWidget):
             else:
                 editor = self._editor(name, pin.dtype, self._parameter(name, pin.value))
             self._disable_if_wired(name, editor)
-            self._form.addRow(QLabel(name), editor)
+            self._form.addRow(self._label(name), editor)
             self._editors[name] = (editor, pin.dtype)
 
     def _add_choice_row(self, template: Block, name: str) -> QComboBox:
@@ -190,7 +311,7 @@ class PropertiesPanel(QWidget):
         combo.setCurrentText(str(self._parameter(name) or template.input(name).value))
         combo.setToolTip(PIN_DESCRIPTIONS[name])
         combo.currentTextChanged.connect(partial(self._set_value, name))
-        self._form.addRow(QLabel(name), combo)
+        self._form.addRow(self._label(name), combo)
         return combo
 
     def _add_text_row(self, name: str, button: QPushButton) -> tuple[QWidget, QLineEdit]:
@@ -203,11 +324,11 @@ class PropertiesPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(edit, 1)
         layout.addWidget(button)
-        self._form.addRow(QLabel(name), row)
+        self._form.addRow(self._label(name), row)
         return row, edit
 
     def _add_region_row(self) -> None:
-        button = QPushButton("Select region…")
+        button = QPushButton("Select…")
         button.setToolTip("Drag a rectangle on the screen to define the region")
         button.clicked.connect(self._pick_region)
         _row, self._region_edit = self._add_text_row("REGION", button)
@@ -241,7 +362,7 @@ class PropertiesPanel(QWidget):
 
     def _editor(self, name: str, dtype: PinDType, value: object) -> QWidget:
         if dtype is PinDType.BOOL:
-            checkbox = QCheckBox()
+            checkbox = Switch()
             checkbox.setChecked(bool(value))
             checkbox.setToolTip(f"Set the boolean value of input pin {name}")
             checkbox.toggled.connect(partial(self._set_value, name))
@@ -387,14 +508,17 @@ class PropertiesPanel(QWidget):
         else:
             combo.setToolTip("Input device to read: a name, or a path like /dev/input/event0.")
             self._populate_devices(combo)
-            refresh = QPushButton("Refresh")
+            refresh = QPushButton()
+            refresh.setProperty("kind", "icon")
+            refresh.setIcon(icons.icon("refresh", colors().text))
+            refresh.setAccessibleName("Refresh")
             refresh.setToolTip("Look for newly connected devices")
             refresh.clicked.connect(lambda: self._refresh_devices(combo))
             layout.addWidget(refresh)
         self._show_device(combo, str(self._parameter("DEVICE")))
         combo.editTextChanged.connect(lambda _text: self._device_edited(combo))
         self._device_combo = combo
-        self._form.addRow(QLabel("Device"), row)
+        self._form.addRow(self._label("DEVICE"), row)
 
     def _device_edited(self, combo: QComboBox) -> None:
         text = combo.currentText()
@@ -462,7 +586,7 @@ class PropertiesPanel(QWidget):
             self._fail_slot = None
 
     def _build_record_row(self, *, is_output: bool) -> None:
-        button = QPushButton("Record key/button…")
+        button = QPushButton("Record Key…")
         button.setToolTip(
             "Press the key or button to send, and its name is filled in as CODE"
             if is_output
@@ -479,7 +603,8 @@ class PropertiesPanel(QWidget):
 
         def start_recording() -> None:
             button.setEnabled(False)
-            status.setText("recording… press a key or button")
+            self._recording = True
+            status.setText("Press the key or button now…")
             # The window sees the key press too: it must not end up in a text field.
             self.setFocus()
             self._recorder.start(self._device_paths())
@@ -489,14 +614,17 @@ class PropertiesPanel(QWidget):
             if self._record_button is not button:
                 return
             button.setEnabled(True)
-            status.setText(f"recorded {code_name}")
+            # The window may see the key press only after the recorder did.
+            QTimer.singleShot(300, self, self._recording_done)
+            status.setText(f"Recorded {code_name}")
             self._show_value("CODE", code_name)
 
         def on_failed(message: str) -> None:
             if self._record_button is not button:
                 return
             button.setEnabled(True)
-            status.setText(f"record failed: {message}")
+            self._recording = False
+            status.setText(f"Recording failed: {message}")
 
         button.clicked.connect(start_recording)
         self._record_slot = on_recorded
@@ -509,4 +637,4 @@ class PropertiesPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(button)
         layout.addWidget(status)
-        self._form.addRow(QLabel("Record"), row)
+        self._form.addRow(row)

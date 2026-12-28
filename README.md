@@ -44,19 +44,26 @@ group, which lets **every program you run** read all input devices.
 input-automation gui [project.yaml]
 ```
 
-- **Add a block:** drag it from the palette onto the canvas.
+![The editor with a running project](docs/editor.png)
+
+- **Add a block:** drag it from the list on the left, or double-click it. The
+  search field (Ctrl+F) also finds PLC names such as `TON`.
 - **Wire:** drag from an output pin (right) to an input pin (left), or click one
-  after the other. An output can feed many inputs; an input takes one wire.
-  Loops are refused.
+  after the other. Pins that fit light up. An output can feed many inputs; an
+  input takes one wire. Loops are refused.
 - **Move a wire:** click it, then click the pin it should go to instead.
-- **Delete:** select a block or wire and press Del.
-- **Zoom:** Ctrl + mouse wheel.
-- **Set values:** select a block and use the Properties panel. *Record
-  key/button…* fills in the code of the next key you press; *Select region…*
-  and *Pick pixel…* let you choose on a picture of your screen.
-- **Run (F5):** starts the engine, 20 cycles per second. Pins show their live
-  values, and the status bar names missing devices. Changing the diagram stops
-  the engine; moving blocks does not.
+- **Delete:** select blocks or a wire and press Del.
+- **Look around:** scroll, or drag with the middle mouse button. Ctrl + scroll
+  zooms, Ctrl+9 shows everything.
+- **Set values:** select a block and use the panel on the right, where you can
+  also rename it. *Record Key…* fills in the next key you press; *Select…* and
+  *Pick Pixel…* let you choose on a picture of your screen.
+- **Run (F5):** starts the engine, 20 cycles per second. Signals that are on turn
+  green, and the status bar names missing devices. Changing the diagram stops the
+  engine; moving blocks does not.
+
+The editor follows the desktop's light/dark setting and accent color; the ≡ menu
+can fix it to light or dark. It also lists all keyboard shortcuts.
 
 Projects are YAML files, by default in `~/.config/input-automate/projects/`.
 
@@ -102,6 +109,9 @@ constant from the Properties panel.
 | `THRESHOLD` | IN, LIMIT (float) | Q (bool) | IN ≥ LIMIT |
 | `MUX` | SEL (bool), IN1, IN2 (float) | Q (float) | IN2 while SEL is true, else IN1 |
 | `PASS` | IN (float) | Q (float) | IN unchanged |
+
+The editor shows readable names: `TON` is "On Delay", its pin `PT` is "Time". Point
+at a block to see the short names, which project files use.
 
 A comparison without a value on one of its inputs is false.
 

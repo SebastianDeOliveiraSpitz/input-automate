@@ -7,9 +7,9 @@
 name: volume-down
 blocks:
   - { id: f10, type: INPUT, parameters: { CODE: KEY_F10 }, position: [40, 40] }
-  - { id: burst, type: TP, parameters: { PT: 0.5 }, position: [260, 40] }
-  - { id: taps, type: CLK, parameters: { PERIOD: 0.2, "ON": 0.1 }, position: [480, 40] }
-  - { id: volume, type: OUTPUT, parameters: { CODE: KEY_VOLUMEDOWN }, position: [700, 40] }
+  - { id: burst, type: TP, parameters: { PT: 0.5 }, position: [270, 40] }
+  - { id: taps, type: CLK, parameters: { PERIOD: 0.2, "ON": 0.1 }, position: [500, 40] }
+  - { id: volume, type: OUTPUT, parameters: { CODE: KEY_VOLUMEDOWN }, position: [730, 40] }
 wires:
   - { src_block: f10, src_pin: Q, dst_block: burst, dst_pin: IN }
   - { src_block: burst, src_pin: Q, dst_block: taps, dst_pin: IN }

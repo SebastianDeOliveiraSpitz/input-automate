@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import cast
 
 from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QPointF,
+    QRectF,
     QSettings,
     QStandardPaths,
     Qt,
@@ -14,24 +20,38 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QCloseEvent,
+    QColor,
     QGuiApplication,
     QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QShowEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QDockWidget,
     QFileDialog,
+    QFormLayout,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QToolButton,
     QWidget,
 )
 
+from input_automation import __version__
 from input_automation.engine.scan import ScanExecutor
 from input_automation.engine.wires import (
     WireGraph,
+    WireGraphError,
 )
+from input_automation.gui import icons
 from input_automation.gui.canvas import BlockCanvas
 from input_automation.gui.documents import (
     RecentProjects,
@@ -39,9 +59,25 @@ from input_automation.gui.documents import (
     project_name,
     project_to_canvas,
 )
-from input_automation.gui.palette import BlockPalette
+from input_automation.gui.palette import BlockPalette, PaletteSidebar
 from input_automation.gui.properties import PropertiesPanel
-from input_automation.gui.theme import THEME_SETTING_KEY, apply_theme
+from input_automation.gui.theme import (
+    DARK,
+    LIGHT,
+    SYSTEM,
+    THEME_SETTING_KEY,
+    apply_theme,
+    colors,
+    desktop_setting,
+)
+from input_automation.gui.widgets import (
+    ICON_SIZE,
+    HeaderBar,
+    Toast,
+    flat_button,
+    refresh_icons,
+    rounded_menu,
+)
 from input_automation.io.bundle import IOBundle
 from input_automation.io.capture import CaptureInputProvider
 from input_automation.io.evdev import EvdevInputProvider
@@ -56,7 +92,9 @@ RUN_CYCLE_MS = 50  # scan cycle period while the canvas is running (20 Hz)
 GUI_CONFIG_DIR = Path.home() / ".config" / "input-automate"
 SETTINGS_FILE = GUI_CONFIG_DIR / "gui.ini"
 APPLICATIONS = QStandardPaths.StandardLocation.ApplicationsLocation
-RUN_TOOLTIP = "Start/stop the cyclic scan engine: read inputs, evaluate blocks, write outputs (F5)"
+LAYOUT_VERSION = 2  # of the saved sidebar layout; others are ignored
+RESIZE_MARGIN = 5  # width of the window edges that resize it
+RUN_TOOLTIP = "Start or stop the automation (F5)"
 PROJECT_FILE_FILTER = "Project files (*.yaml *.yml *.json)"
 
 
@@ -68,7 +106,6 @@ class CanvasWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("input-automation — function block canvas")
-        self._canvas = BlockCanvas()
         self._executor: ScanExecutor | None = None
         self._timer: QTimer | None = None
         self._io: IOBundle | None = None
@@ -85,77 +122,74 @@ class CanvasWindow(QMainWindow):
             if app is not None
             else "light"
         )
+        self._canvas = BlockCanvas()  # after the theme, which colours its icons
         self._recent = RecentProjects(self._settings)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)  # the header bar replaces it
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)  # round corners
+        self._edges = Qt.Edge(0)
         self.setCentralWidget(self._canvas)
 
         self._palette = BlockPalette()
+        self._palette.blockChosen.connect(self._canvas.add_block_in_view)
         self._canvas.set_palette(self._palette)
-        self._palette_dock = QDockWidget("Palette", self)
-        self._palette_dock.setObjectName("palette_dock")
-        self._palette_dock.setWidget(self._palette)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._palette_dock)
+        self._sidebar = PaletteSidebar(self._palette)
+        self._palette_dock = self._add_sidebar(
+            "palette_dock", self._sidebar, Qt.DockWidgetArea.LeftDockWidgetArea, 230
+        )
 
         self._properties = PropertiesPanel()
-        self._canvas.selectionChanged.connect(
-            lambda: self._properties.set_block(self._canvas.selected_block())
+        self._canvas.selectionChanged.connect(self._show_selection)
+        self._properties.parametersChanged.connect(self._canvas.parameters_changed)
+        self._properties.renameRequested.connect(self._rename_block)
+        self._properties.deleteRequested.connect(self._canvas.delete_selected)
+        self._properties_dock = self._add_sidebar(
+            "properties_dock", self._properties, Qt.DockWidgetArea.RightDockWidgetArea, 290
         )
-        self._properties.parametersChanged.connect(self._canvas.graphChanged)
-        self._properties_dock = QDockWidget("Properties", self)
-        self._properties_dock.setObjectName("properties_dock")
-        self._properties_dock.setWidget(self._properties)
-        self._properties_dock.setMinimumWidth(240)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._properties_dock)
-
-        bar = self.addToolBar("canvas")
-        bar.setObjectName("canvas_toolbar")
-        self._new_act = QAction("New", self)
-        self._new_act.setToolTip("Create a new empty project")
-        self._new_act.setShortcut(QKeySequence.StandardKey.New)
-        self._new_act.triggered.connect(lambda: self._new())
-        self._open_act = QAction("Open…", self)
-        self._open_act.setToolTip("Open a project file (.yaml or .json)")
-        self._open_act.setShortcut(QKeySequence.StandardKey.Open)
-        self._open_act.triggered.connect(lambda: self._open())
-        self._save_act = QAction("Save", self)
-        self._save_act.setToolTip("Save the current project")
-        self._save_act.setShortcut(QKeySequence.StandardKey.Save)
-        self._save_act.triggered.connect(lambda: self._save())
-        validate_act = QAction("Validate graph", self)
-        validate_act.setToolTip("Check the wiring graph: blocks, pins, pin types and cycles")
-        validate_act.triggered.connect(self._validate)
-        self._run_action = QAction("Run", self)
-        self._run_action.setToolTip(RUN_TOOLTIP)
-        self._run_action.setShortcut(QKeySequence("F5"))
-        self._run_action.setCheckable(True)
-        self._run_action.triggered.connect(self._toggle_run)
-        bar.addAction(self._new_act)
-        bar.addAction(self._open_act)
-        bar.addAction(self._save_act)
-        bar.addSeparator()
-        bar.addAction(validate_act)
-        bar.addAction(self._run_action)
-        self._build_menu_bar()
+        self._toast = Toast(self)
+        self._build_actions()
+        self._build_header()
         # Remember the panel's last size, position and visibility so it stops
         # dominating the canvas on every start (issue #14).
+        self.resize(1200, 760)
         geometry = self._settings.value("main/geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
         window_state = self._settings.value("main/windowState")
         if window_state is not None:
-            self.restoreState(window_state)
-
+            self.restoreState(window_state, LAYOUT_VERSION)
         self._canvas.graphChanged.connect(self._mark_dirty)
         self._canvas.layoutChanged.connect(self._mark_dirty)
         self._canvas.wiringRefused.connect(self._report)
         self._canvas.graphChanged.connect(self._on_graph_edited)
         self._update_title()
-        self.statusBar().showMessage(
-            "Drag blocks from the palette. Drag from an output pin to an input pin, or click "
-            "one after the other, to wire. Ctrl+wheel zooms."
-        )
+        self.statusBar().setSizeGripEnabled(False)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._desktop_scheme_changed)
+
+    def _add_sidebar(
+        self, name: str, content: QWidget, area: Qt.DockWidgetArea, width: int
+    ) -> QDockWidget:
+        """A resizable sidebar without a title bar; the header bar toggles it."""
+        dock = QDockWidget(self)
+        dock.setObjectName(name)
+        dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        dock.setTitleBarWidget(QWidget())
+        content.setMinimumWidth(200)
+        dock.setWidget(content)
+        self.addDockWidget(area, dock)
+        self.resizeDocks([dock], [width], Qt.Orientation.Horizontal)
+        return dock
+
+    def _show_selection(self) -> None:
+        self._properties.set_block(self._canvas.selected_block())
+
+    def _rename_block(self, block_id: str, name: str) -> None:
+        try:
+            self._canvas.rename_block(block_id, name)
+        except WireGraphError as exc:
+            self._report(str(exc))
 
     def _report(self, message: str) -> None:
-        self.statusBar().showMessage(message, 8000)
+        self._toast.show_message(message)
 
     def _checked_graph(self) -> WireGraph | None:
         """The diagram as a graph that can run; ``None`` after reporting why not."""
@@ -163,14 +197,16 @@ class CanvasWindow(QMainWindow):
             graph = self._canvas.to_graph()
             graph.topological_order()  # refuses cyclic graphs
         except Exception as exc:  # noqa: BLE001 - report in the status bar
-            self._report(f"invalid graph: {exc}")
+            self._report(f"this cannot run: {exc}")
             return None
         return graph
 
     def _validate(self) -> None:
         graph = self._checked_graph()
         if graph is not None:
-            self._report(f"graph OK: {len(graph.blocks())} blocks, {len(graph.wires())} wires")
+            self._report(
+                f"no problems found: {len(graph.blocks())} blocks, {len(graph.wires())} wires"
+            )
 
     # -- run / stop -------------------------------------------------------
 
@@ -199,8 +235,8 @@ class CanvasWindow(QMainWindow):
         self._timer.setInterval(RUN_CYCLE_MS)
         self._timer.timeout.connect(self._run_cycle)
         self._run_action.setChecked(True)
-        self._run_action.setText("Stop")
-        self._run_action.setToolTip(RUN_TOOLTIP)
+        self._show_run_state("Stop", RUN_TOOLTIP)
+        self._canvas.set_live(True)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             self._io.open(graph)  # new virtual devices take a moment
@@ -215,15 +251,15 @@ class CanvasWindow(QMainWindow):
             self._executor.run_once()
         except Exception as exc:  # noqa: BLE001 - stop cleanly, report in bar
             self._stop_run()
-            self.statusBar().showMessage(f"run error: {exc}")
+            self._report(f"stopped because of an error: {exc}")
             return
         self._cycle_count += 1
         self._canvas.refresh_pin_values(self._executor.graph)
         problems = self._io.problems
         self.statusBar().showMessage(
-            f"running with problems: {'; '.join(problems)}"
+            f"Running with problems: {'; '.join(problems)}"
             if problems
-            else f"running: {self._cycle_count} cycles"
+            else f"Running · {self._cycle_count} cycles"
         )
 
     def _stop_run(self) -> None:
@@ -236,9 +272,16 @@ class CanvasWindow(QMainWindow):
             self._io = None
         self._executor = None
         self._run_action.setChecked(False)
-        self._run_action.setText("Run")
-        self._run_action.setToolTip(RUN_TOOLTIP)
-        self.statusBar().showMessage("stopped")
+        self._show_run_state("Run", RUN_TOOLTIP)
+        self._canvas.set_live(False)
+        self.statusBar().showMessage("Stopped")
+
+    def _show_run_state(self, text: str, tooltip: str) -> None:
+        self._run_action.setText(text)
+        self._run_action.setToolTip(tooltip)
+        self._run_action.setIcon(
+            icons.icon("stop" if text == "Stop" else "run", QColor(Qt.GlobalColor.white))
+        )
 
     # -- edit-while-running guard ----------------------------------------
 
@@ -255,10 +298,10 @@ class CanvasWindow(QMainWindow):
         if self._timer is None:
             return
         self._stop_run()
-        self._run_action.setText("Apply")
-        self._run_action.setToolTip(
+        self._show_run_state(
+            "Apply",
             "The graph was edited while running. Click Apply to restart the "
-            "engine with the current configuration."
+            "engine with the current configuration.",
         )
         self.statusBar().showMessage(
             "Engine stopped: graph edited while running — click Apply to "
@@ -266,78 +309,298 @@ class CanvasWindow(QMainWindow):
             0,
         )
 
-    # -- project save / open ---------------------------------------------
+    # -- actions and header bar -------------------------------------------
 
-    def _build_menu_bar(self) -> None:
-        file_menu = self.menuBar().addMenu("&File")
-        file_menu.addAction(self._new_act)
-        file_menu.addAction(self._open_act)
-        file_menu.addAction(self._save_act)
-        save_as_act = QAction("Save As…", self)
-        save_as_act.setToolTip("Save the project under a new name")
-        save_as_act.setShortcut(QKeySequence.StandardKey.SaveAs)
-        save_as_act.triggered.connect(lambda: self._save_as())
-        file_menu.addAction(save_as_act)
-        file_menu.addSeparator()
-        self._recent_menu: QMenu = file_menu.addMenu("Open Recent")
-        file_menu.addSeparator()
-        exit_act = QAction("Exit", self)
-        exit_act.setToolTip("Close the application")
-        exit_act.setShortcut(QKeySequence.StandardKey.Quit)
-        exit_act.triggered.connect(lambda: self.close())
-        file_menu.addAction(exit_act)
-        file_menu.aboutToShow.connect(self._refresh_recent_menu)
+    def _action(
+        self,
+        text: str,
+        tooltip: str,
+        slot: Callable[[], object],
+        shortcut: QKeySequence | QKeySequence.StandardKey | str | None = None,
+    ) -> QAction:
+        """An action whose shortcut works although there is no menu bar."""
+        action = QAction(text, self)
+        if shortcut is not None:
+            action.setShortcut(QKeySequence(shortcut))
+            keys = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            tooltip = f"{tooltip} ({keys})"
+        action.setToolTip(tooltip)
+        action.triggered.connect(lambda: slot())
+        self.addAction(action)
+        return action
+
+    def _toggle(self, text: str, tooltip: str, dock: QDockWidget, shortcut: str) -> QAction:
+        """A checkable action that shows or hides a sidebar."""
+        action = QAction(text, self, checkable=True)
+        action.setShortcut(QKeySequence(shortcut))
+        action.setToolTip(f"{tooltip} ({shortcut})")
+        action.setChecked(not dock.isHidden())
+        action.toggled.connect(dock.setVisible)
+        dock.visibilityChanged.connect(lambda _visible: action.setChecked(not dock.isHidden()))
+        self.addAction(action)
+        return action
+
+    def _build_actions(self) -> None:
+        keys = QKeySequence.StandardKey
+        self._new_act = self._action(
+            "New", "Create a new empty project", self._new, keys.New
+        )
+        self._open_act = self._action("Open…", "Open a project file", self._open, keys.Open)
+        self._open_act.setIconText("Open")
+        self._save_act = self._action("Save", "Save the project", self._save, keys.Save)
+        self._save_as_act = self._action(
+            "Save As…", "Save the project under a new name", self._save_as, "Ctrl+Shift+S"
+        )
+        self._check_act = self._action(
+            "Check for Problems", "Check blocks and wires without running", self._validate, "F7"
+        )
+        self._shortcuts_act = self._action(
+            "Keyboard Shortcuts", "Show all shortcuts", self._show_shortcuts, "Ctrl+?"
+        )
+        self._quit_act = self._action("Quit", "Close the application", self.close, keys.Quit)
+        self._run_action = QAction("Run", self, checkable=True)
+        self._run_action.setShortcut(QKeySequence("F5"))
+        self._run_action.triggered.connect(self._toggle_run)
+        self.addAction(self._run_action)
+        self._show_run_state("Run", RUN_TOOLTIP)
+        self._view_palette_act = self._toggle(
+            "Blocks", "Show or hide the blocks", self._palette_dock, "F9"
+        )
+        self._view_properties_act = self._toggle(
+            "Properties", "Show or hide the properties", self._properties_dock, "Shift+F9"
+        )
+        canvas = self._canvas
+        self._action("Zoom in", "Zoom in", lambda: canvas.zoom(1.25), "Ctrl++")
+        self._action("Zoom in", "Zoom in", lambda: canvas.zoom(1.25), "Ctrl+=")
+        self._action("Zoom out", "Zoom out", lambda: canvas.zoom(0.8), "Ctrl+-")
+        self._action("Original size", "Original size", canvas.original_size, "Ctrl+0")
+        self._action("Show everything", "Show the whole diagram", canvas.show_all, "Ctrl+9")
+        self._action("Search blocks", "Search blocks", self._search_blocks, "Ctrl+F")
+
+    def _build_header(self) -> None:
+        """Arrange the actions the way GNOME applications do."""
+        layout = desktop_setting("org.gnome.desktop.wm.preferences", "button-layout")
+        self._header = HeaderBar(
+            self, minimize="minimize" in layout, maximize="maximize" in layout
+        )
+        self._recent_menu = rounded_menu(QMenu(self))
+        self._recent_menu.aboutToShow.connect(self._refresh_recent_menu)
         self._refresh_recent_menu()
 
-        view_menu = self.menuBar().addMenu("&View")
-        self._view_properties_act = QAction("Properties", self, checkable=True)
-        self._view_properties_act.setToolTip("Show or hide the properties panel")
-        self._view_properties_act.setChecked(self._properties_dock.isVisible())
-        self._view_properties_act.toggled.connect(self._properties_dock.setVisible)
-        self._properties_dock.visibilityChanged.connect(
-            self._view_properties_act.setChecked
+        open_button = QToolButton()
+        open_button.setProperty("kind", "split")
+        open_button.setDefaultAction(self._open_act)
+        open_button.setMenu(self._recent_menu)
+        open_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        new_button = flat_button("new", self._new_act.toolTip())
+        new_button.clicked.connect(lambda: self._new())
+        save_button = QToolButton()
+        save_button.setProperty("kind", "flat")
+        save_button.setDefaultAction(self._save_act)
+        run_button = QToolButton()
+        run_button.setProperty("kind", "run")
+        run_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        run_button.setIconSize(ICON_SIZE)
+        run_button.setDefaultAction(self._run_action)
+        menu_button = flat_button("menu", "Main menu")
+        menu_button.setMenu(self._main_menu())
+        menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._header.set_content(
+            [self._sidebar_button("sidebar-left", self._view_palette_act), open_button, new_button],
+            [
+                run_button,
+                save_button,
+                menu_button,
+                self._sidebar_button("sidebar-right", self._view_properties_act),
+            ],
         )
-        view_menu.addAction(self._view_properties_act)
+        self.setMenuWidget(self._header)
 
-        self._view_palette_act = QAction("Palette", self, checkable=True)
-        self._view_palette_act.setToolTip("Show or hide the block palette")
-        self._view_palette_act.setChecked(self._palette_dock.isVisible())
-        self._view_palette_act.toggled.connect(self._palette_dock.setVisible)
-        self._palette_dock.visibilityChanged.connect(
-            self._view_palette_act.setChecked
+    @staticmethod
+    def _sidebar_button(icon_name: str, action: QAction) -> QToolButton:
+        button = flat_button(icon_name, action.toolTip())
+        button.setCheckable(True)
+        button.setChecked(action.isChecked())
+        button.toggled.connect(action.setChecked)
+        action.toggled.connect(button.setChecked)
+        return button
+
+    def _main_menu(self) -> QMenu:
+        menu = rounded_menu(QMenu(self))
+        menu.addActions([self._save_as_act, self._check_act])
+        menu.addSeparator()
+        look = rounded_menu(menu.addMenu("Appearance"))
+        group = QActionGroup(self)
+        chosen = str(self._settings.value(THEME_SETTING_KEY, SYSTEM))
+        for text, scheme in (("Follow System", SYSTEM), ("Light", LIGHT), ("Dark", DARK)):
+            action = QAction(text, self, checkable=True)
+            action.setChecked(scheme == chosen)
+            action.triggered.connect(partial(self._choose_scheme, scheme))
+            group.addAction(action)
+            look.addAction(action)
+        menu.addSeparator()
+        menu.addActions([self._shortcuts_act])
+        menu.addAction(self._action("About Input Automation", "Version", self._show_about))
+        menu.addSeparator()
+        menu.addAction(self._quit_act)
+        return menu
+
+    def _search_blocks(self) -> None:
+        self._view_palette_act.setChecked(True)
+        self._sidebar.search.setFocus()
+        self._sidebar.search.selectAll()
+
+    def _show_shortcuts(self) -> None:
+        """List the shortcuts of all actions, and what the mouse does."""
+        rows = {
+            action.text().rstrip("…"): action.shortcut().toString(
+                QKeySequence.SequenceFormat.NativeText
+            )
+            for action in reversed(self.actions())
+            if not action.shortcut().isEmpty()
+        }
+        rows = dict(reversed(rows.items()))
+        rows |= {
+            "Delete selection": "Del",
+            "Cancel wiring": "Esc",
+            "Move the view": "Scroll, or drag with the middle button",
+            "Zoom": "Ctrl + scroll",
+        }
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Keyboard Shortcuts")
+        form = QFormLayout(dialog)
+        form.setContentsMargins(24, 20, 24, 24)
+        form.setHorizontalSpacing(32)
+        for text, shortcut in rows.items():
+            label = QLabel(shortcut)
+            label.setProperty("kind", "dim")
+            form.addRow(text, label)
+        dialog.exec()
+
+    def _show_about(self) -> None:
+        QMessageBox.about(
+            self,
+            "About Input Automation",
+            f"<h3>Input Automation {__version__}</h3>"
+            "<p>Automate inputs with function block diagrams.</p>",
         )
-        view_menu.addAction(self._view_palette_act)
 
-        self._view_dark_act = QAction("Dark mode", self, checkable=True)
-        self._view_dark_act.setToolTip(
-            "Switch the canvas between the light and dark Adwaita theme"
-        )
-        self._view_dark_act.setChecked(self._theme == "dark")
-        self._view_dark_act.toggled.connect(self._toggle_dark_mode)
-        view_menu.addAction(self._view_dark_act)
+    # -- appearance -------------------------------------------------------
 
-    def _toggle_dark_mode(self, checked: bool) -> None:
-        """Persist the dark-mode choice and re-apply the theme live."""
+    def _choose_scheme(self, scheme: str, _checked: bool = False) -> None:
+        """Persist the light/dark choice and apply it."""
+        self._settings.setValue(THEME_SETTING_KEY, scheme)
+        self._refresh_theme()
+
+    def _desktop_scheme_changed(self) -> None:
+        if str(self._settings.value(THEME_SETTING_KEY, SYSTEM)) == SYSTEM:
+            self._refresh_theme()
+
+    def _refresh_theme(self) -> None:
         app = QApplication.instance()
-        if app is None:
+        if not isinstance(app, QApplication):
             return
-        self._settings.setValue(
-            THEME_SETTING_KEY, "dark" if checked else "light"
-        )
-        self._theme = apply_theme(cast(QApplication, app), self._settings)
-        self._palette.refresh_theme()
+        theme = apply_theme(app, self._settings)
+        if theme == self._theme:
+            return
+        self._theme = theme
+        refresh_icons(self)
+        self._sidebar.refresh_theme()
+        self._properties.refresh_theme()
+        self._canvas.refresh_theme()
+        self.update()
+
+    # -- window without a system title bar --------------------------------
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """The window background: rounded, unless it fills the screen."""
+        del event
+        c = colors()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(c.window)
+        if self.isMaximized() or self.isFullScreen():
+            painter.fillRect(self.rect(), c.window)
+        else:
+            painter.setPen(QPen(c.border, 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+        painter.end()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self.windowHandle().installEventFilter(self)
+
+    def _edges_at(self, position: QPointF) -> Qt.Edge:
+        """The window edges at ``position`` that a drag would resize."""
+        edges = Qt.Edge(0)
+        if self.isMaximized() or self.isFullScreen():
+            return edges
+        for near, edge in (
+            (position.x() < RESIZE_MARGIN, Qt.Edge.LeftEdge),
+            (position.x() >= self.width() - RESIZE_MARGIN, Qt.Edge.RightEdge),
+            (position.y() < RESIZE_MARGIN, Qt.Edge.TopEdge),
+            (position.y() >= self.height() - RESIZE_MARGIN, Qt.Edge.BottomEdge),
+        ):
+            if near:
+                edges |= edge
+        return edges
+
+    def _show_edges(self, edges: Qt.Edge) -> None:
+        """Show the resize cursor at the edges, whatever widget is there."""
+        if edges == self._edges:
+            return
+        if self._edges:
+            QApplication.restoreOverrideCursor()
+        self._edges = edges
+        if edges:
+            horizontal = edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge)
+            vertical = edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge)
+            shape = Qt.CursorShape.SizeHorCursor if horizontal else Qt.CursorShape.SizeVerCursor
+            if horizontal and vertical:
+                falling = edges in (
+                    Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+                    Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+                )
+                shape = (
+                    Qt.CursorShape.SizeFDiagCursor if falling else Qt.CursorShape.SizeBDiagCursor
+                )
+            QApplication.setOverrideCursor(shape)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Resize the window when its edges are dragged."""
+        kind = event.type()
+        if watched is not self.windowHandle():
+            return super().eventFilter(watched, event)
+        if kind == QEvent.Type.Leave:
+            self._show_edges(Qt.Edge(0))
+        elif isinstance(event, QMouseEvent) and kind in (
+            QEvent.Type.MouseMove,
+            QEvent.Type.MouseButtonPress,
+        ):
+            pressed = event.buttons() != Qt.MouseButton.NoButton
+            if kind == QEvent.Type.MouseMove and pressed:
+                return False  # a drag that began elsewhere
+            edges = self._edges_at(event.position())
+            self._show_edges(edges)
+            if edges and event.button() == Qt.MouseButton.LeftButton:
+                self._show_edges(Qt.Edge(0))
+                self.windowHandle().startSystemResize(edges)
+                return True
+        return False
+
+    # -- project files ----------------------------------------------------
 
     def _refresh_recent_menu(self) -> None:
         self._recent_menu.clear()
         for path in self._recent.paths():
             if not Path(path).exists():
                 continue
-            action = QAction(path, self)
+            action = QAction(_short_path(path), self._recent_menu)
             action.setData(path)
             action.triggered.connect(partial(self._open_recent, Path(path)))
             self._recent_menu.addAction(action)
         if not self._recent_menu.actions():
-            empty = QAction("(no recent projects)", self)
+            empty = QAction("No recent projects", self._recent_menu)
             empty.setEnabled(False)
             self._recent_menu.addAction(empty)
 
@@ -395,7 +658,7 @@ class CanvasWindow(QMainWindow):
         self._recent.add(path)
         self._update_title()
         self.statusBar().showMessage(
-            f"opened {path.name}: {len(project.blocks)} blocks, {len(project.wires)} wires",
+            f"Opened {path.name}: {len(project.blocks)} blocks, {len(project.wires)} wires",
             3000,
         )
 
@@ -414,7 +677,7 @@ class CanvasWindow(QMainWindow):
         self._dirty = False
         self._recent.add(path)
         self._update_title()
-        self.statusBar().showMessage(f"saved {path}", 3000)
+        self.statusBar().showMessage(f"Saved {path}", 3000)
         return True
 
     def _save_as(self) -> bool:
@@ -444,20 +707,17 @@ class CanvasWindow(QMainWindow):
         self._path = None
         self._dirty = False
         self._update_title()
-        self.statusBar().showMessage("new project", 2000)
+        self.statusBar().showMessage("New project", 2000)
 
     def _mark_dirty(self) -> None:
         self._dirty = True
         self._update_title()
 
     def _update_title(self) -> None:
-        name = self._path.stem if self._path else "untitled"
-        title = f"input-automation — function block canvas — {name}"
-        if self._path is None:
-            title += " (unsaved)"
-        if self._dirty:
-            title += " •"
-        self.setWindowTitle(title)
+        name = self._path.stem if self._path else "New Project"
+        folder = _short_path(str(self._path.parent)) if self._path else "Not saved yet"
+        self._header.set_title(name, "Unsaved changes" if self._dirty else folder)
+        self.setWindowTitle(f"{name}{' •' if self._dirty else ''} – Input Automation")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Ask about unsaved changes, release all devices, and persist window
@@ -469,8 +729,14 @@ class CanvasWindow(QMainWindow):
             self._stop_run()
         self._properties.stop_recording()
         self._settings.setValue("main/geometry", self.saveGeometry())
-        self._settings.setValue("main/windowState", self.saveState())
+        self._settings.setValue("main/windowState", self.saveState(LAYOUT_VERSION))
         super().closeEvent(event)
+
+
+def _short_path(path: str) -> str:
+    """``path`` with the home directory as ``~``."""
+    home = str(Path.home())
+    return f"~{path[len(home):]}" if path.startswith(home + "/") else path
 
 
 def run(path: Path | None = None) -> None:
@@ -480,9 +746,10 @@ def run(path: Path | None = None) -> None:
     # refuses names without a menu entry (installed by system-setup.sh).
     if QStandardPaths.locate(APPLICATIONS, "input-automation.desktop"):
         QGuiApplication.setDesktopFileName("input-automation")
+    # Follows the desktop's light/dark setting and uses its own file dialogs.
+    os.environ.setdefault("QT_QPA_PLATFORMTHEME", "xdgdesktopportal")
     app = QApplication.instance() or QApplication([])
     win = CanvasWindow()
-    win.resize(1000, 700)
     win.show()
     if path is not None:
         win._open_path(path)

@@ -17,7 +17,6 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QCloseEvent,
-    QColor,
     QDrag,
     QDragEnterEvent,
     QDragMoveEvent,
@@ -49,7 +48,7 @@ from input_automation.engine.wires import (
 from input_automation.gui import properties, theme, window
 from input_automation.gui.canvas import BlockCanvas
 from input_automation.gui.documents import canvas_to_project
-from input_automation.gui.palette import BLOCK_MIME, BlockPalette
+from input_automation.gui.palette import BLOCK_MIME, TYPE_ROLE, BlockPalette
 from input_automation.gui.properties import PropertiesPanel
 from input_automation.gui.recording import InputRecorder
 from input_automation.gui.window import CanvasWindow
@@ -65,7 +64,7 @@ class TestBlockPalette:
     def test_lists_all_registered_block_types(self, qtbot) -> None:  # type: ignore[no-untyped-def]
         palette = BlockPalette()
         qtbot.addWidget(palette)
-        types = [palette.item(i).text() for i in range(palette.count())]
+        types = [palette.item(i).data(TYPE_ROLE) for i in range(palette.count())]
         for expected in ("AND", "OR", "NOT", "TON", "CTU", "CAPTURE", "INPUT", "OUTPUT"):
             assert expected in types
 
@@ -73,73 +72,10 @@ class TestBlockPalette:
         palette = BlockPalette()
         qtbot.addWidget(palette)
         assert palette.selected_block_type() is None
-        matches = palette.findItems("AND", Qt.MatchFlag.MatchExactly)
+        matches = palette.findItems("And", Qt.MatchFlag.MatchExactly)
         assert matches
         palette.setCurrentItem(matches[0])
         assert palette.selected_block_type() == "AND"
-
-
-class TestBlockPaletteTheme:
-    """BlockPalette header bars and block tints derive from QApplication.palette()
-    (issue #20) so they invert correctly when the theme is switched instead of
-    staying coupled to the colors present at construction time.
-    """
-
-    def test_colors_derive_from_palette(self, qtbot) -> None:  # type: ignore[no-untyped-def]
-        app = QApplication.instance()
-        assert app is not None
-        pal = theme.app_palette()
-
-        palette = BlockPalette()
-        qtbot.addWidget(palette)
-
-        header = block = None
-        for index in range(palette.count()):
-            item = palette.item(index)
-            assert item is not None
-            if item.flags() == Qt.ItemFlag.NoItemFlags:
-                header = item
-            elif block is None:
-                block = item
-        assert header is not None
-        assert block is not None
-
-        assert header.background().color() == pal.color(QPalette.ColorRole.Highlight)
-        assert header.foreground().color() == pal.color(
-            QPalette.ColorRole.HighlightedText
-        )
-        expected_tint = QColor(pal.color(QPalette.ColorRole.Highlight))
-        expected_tint.setAlpha(22)
-        assert block.background().color() == expected_tint
-
-    def test_colors_change_with_theme(self, qtbot, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        app = QApplication.instance()
-        assert app is not None
-        settings = QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)
-
-        palette = BlockPalette()
-        qtbot.addWidget(palette)
-        header = None
-        for index in range(palette.count()):
-            item = palette.item(index)
-            assert item is not None
-            if item.flags() == Qt.ItemFlag.NoItemFlags:
-                header = item
-                break
-        assert header is not None
-
-        settings.setValue(theme.THEME_SETTING_KEY, "dark")
-        theme.apply_theme(app, settings)
-        palette.refresh_theme()
-        dark_bg = header.background().color()
-
-        settings.setValue(theme.THEME_SETTING_KEY, "light")
-        theme.apply_theme(app, settings)
-        palette.refresh_theme()
-        light_bg = header.background().color()
-
-        # The Adwaita dark/light Highlight accents differ, so the palette inverts.
-        assert dark_bg != light_bg
 
 
 class TestTheme:
@@ -155,11 +91,11 @@ class TestTheme:
         palette = app.palette()
         assert (
             palette.color(QPalette.ColorRole.Window)
-            == theme.DARK_PALETTE[QPalette.ColorRole.Window]
+            == theme.colors().window
         )
         assert (
-            palette.color(QPalette.ColorRole.Base)
-            == theme.DARK_PALETTE[QPalette.ColorRole.Base]
+            palette.color(QPalette.ColorRole.Window).lightness()
+            < palette.color(QPalette.ColorRole.WindowText).lightness()
         )
 
     def test_apply_theme_light_resets_palette(self, qtbot, tmp_path) -> None:
@@ -176,64 +112,21 @@ class TestTheme:
 
 
 class TestAdwaitaCanvasColors:
-    """Custom-drawn canvas elements (blocks, wires) derive their colors from
-    the application palette (issue #20) instead of hardcoded hex colors, so
-    they follow the Adwaita light/dark theme.
-    """
-
-    def test_colors_derive_from_palette(self, qtbot) -> None:  # type: ignore[no-untyped-def]
+    def test_wires_change_with_theme(self, qtbot, tmp_path) -> None:  # type: ignore[no-untyped-def]
         app = QApplication.instance()
-        assert app is not None
-        pal = theme.app_palette()
-        assert theme.body_background(pal) == pal.color(
-            QPalette.ColorRole.Base
-        )
-        assert theme.title_background(pal, False) == pal.color(
-            QPalette.ColorRole.Button
-        )
-        assert theme.title_background(pal, True) == pal.color(
-            QPalette.ColorRole.Button
-        ).darker(115)
-        assert theme.border_color(pal) == pal.color(QPalette.ColorRole.Mid)
-        assert theme.pin_label_color(pal) == pal.color(
-            QPalette.ColorRole.Text
-        )
-        assert theme.input_pin_color(pal) == pal.color(
-            QPalette.ColorRole.Highlight
-        )
-        assert theme.output_pin_color(pal) == pal.color(
-            QPalette.ColorRole.Mid
-        )
-
-    def test_colors_change_with_theme(self, qtbot, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        app = QApplication.instance()
-        assert app is not None
         settings = QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)
-
         canvas = BlockCanvas()
         qtbot.addWidget(canvas)
         canvas.add_block("AND", "a1")
         canvas.add_block("AND", "a2")
-        canvas.add_wire("a1", "Q", "a2", "IN1")
-
-        settings.setValue(theme.THEME_SETTING_KEY, "dark")
-        theme.apply_theme(app, settings)
-        dark_pal = theme.app_palette()
-
-        settings.setValue(theme.THEME_SETTING_KEY, "light")
-        theme.apply_theme(app, settings)
-        light_pal = theme.app_palette()
-
-        # Base / Button clearly differ between Adwaita dark and light.
-        assert dark_pal.color(QPalette.ColorRole.Base) != light_pal.color(
-            QPalette.ColorRole.Base
-        )
-        assert theme.body_background(dark_pal) != theme.body_background(
-            light_pal
-        )
-        assert theme.title_background(dark_pal, False) != theme.title_background(
-            light_pal, False
-        )
+        wire = canvas.add_wire("a1", "Q", "a2", "IN1")
+        lightness = {}
+        for scheme in ("dark", "light"):
+            settings.setValue(theme.THEME_SETTING_KEY, scheme)
+            theme.apply_theme(app, settings)
+            canvas.refresh_theme()
+            lightness[scheme] = wire.pen().color().lightness()
+        assert lightness["dark"] > 128 > lightness["light"]
 
 
 class TestBlockCanvas:
@@ -365,7 +258,7 @@ class TestBlockCanvas:
 
     def test_drop_from_palette_adds_block(self, qtbot) -> None:  # type: ignore[no-untyped-def]
         palette = BlockPalette()
-        matches = palette.findItems("OR", Qt.MatchFlag.MatchExactly)
+        matches = palette.findItems("Or", Qt.MatchFlag.MatchExactly)
         assert matches
         palette.setCurrentItem(matches[0])
         canvas = BlockCanvas()
@@ -397,7 +290,7 @@ class TestBlockCanvas:
         not the view itself, so the viewport must forward them to
         BlockCanvas.dropEvent (the 'drag-and-drop does nothing' bug)."""
         palette = BlockPalette()
-        matches = palette.findItems("OR", Qt.MatchFlag.MatchExactly)
+        matches = palette.findItems("Or", Qt.MatchFlag.MatchExactly)
         assert matches
         palette.setCurrentItem(matches[0])
         canvas = BlockCanvas()
@@ -872,7 +765,9 @@ class TestPropertiesPanel:
 
         panel.set_block(canvas.add_block("INPUT", "i"))
         refresh = next(
-            button for button in panel.findChildren(QPushButton) if button.text() == "Refresh"
+            button
+            for button in panel.findChildren(QPushButton)
+            if button.accessibleName() == "Refresh"
         )
         assert refresh.toolTip()
 
@@ -983,7 +878,7 @@ class TestRunStop:
         assert win._executor is None
         assert win._timer is None
         assert win._run_action.text() == "Run"
-        assert "cycle" in win.statusBar().currentMessage().lower()
+        assert "cycle" in win._toast.text().lower()
 
     def test_run_with_invalid_graph_reports_error(self, qtbot) -> None:
         win = CanvasWindow()
@@ -996,7 +891,7 @@ class TestRunStop:
         assert win._executor is None
         assert win._timer is None
         assert win._run_action.text() == "Run"
-        assert "unknown parameter" in win.statusBar().currentMessage().lower()
+        assert "unknown parameter" in win._toast.text().lower()
 
     def test_live_pin_values_update_while_running(self, qtbot, monkeypatch) -> None:
         win = CanvasWindow()
@@ -1188,7 +1083,7 @@ class TestProjectSaveOpen:
         assert win._path == target
         assert not win._dirty
         assert "demo" in win.windowTitle()
-        assert "saved" in win.statusBar().currentMessage()
+        assert "Saved" in win.statusBar().currentMessage()
 
         # re-saving an existing path must not open the dialog again
         dialog_calls: list[tuple] = []
@@ -1213,7 +1108,7 @@ class TestProjectSaveOpen:
         assert win._save() is False
         assert win._path is None
         assert win._dirty
-        assert "unsaved" in win.windowTitle()
+        assert "New Project" in win.windowTitle()
 
     def test_open_action_loads_project(
         self, qtbot, tmp_path, monkeypatch
@@ -1238,7 +1133,7 @@ class TestProjectSaveOpen:
         # pin defaults (incl. the template's DT default) become parameters on reload
         assert win2._canvas.block_item("t").parameters == {"PT": 2.5, "DT": 0.0}
         assert not win2._dirty
-        assert "opened" in win2.statusBar().currentMessage()
+        assert "Opened" in win2.statusBar().currentMessage()
 
     def test_open_path_round_trip_preserves_parameters_and_wires(
         self, qtbot, tmp_path
@@ -1269,15 +1164,15 @@ class TestProjectSaveOpen:
         qtbot.addWidget(win)
         win._canvas.add_block("AND", "a")
         assert win._dirty
-        assert "unsaved" in win.windowTitle()
+        assert "New Project" in win.windowTitle()
 
         win._new()
         assert win._canvas.block_ids() == []
         assert win._canvas.wires() == []
         assert win._path is None
         assert not win._dirty
-        assert "untitled" in win.windowTitle()
-        assert "unsaved" in win.windowTitle()
+        assert "New Project" in win.windowTitle()
+        assert "New Project" in win.windowTitle()
 
     def test_recent_projects_menu(self, qtbot, tmp_path) -> None:  # type: ignore[no-untyped-def]
         settings = self.settings(tmp_path)
@@ -1520,7 +1415,7 @@ class TestInputConfig:
         panel.set_block(canvas.block_item("a"))
         assert panel._editors == {}
         assert panel.findChildren(QComboBox) == []
-        assert panel.findChildren(QPushButton) == []
+        assert panel._record_button is None
 
     def test_device_picker_populated_from_list_devices(
         self, qtbot, monkeypatch
@@ -1621,14 +1516,14 @@ class TestInputConfig:
         record = next(
             button
             for button in panel.findChildren(QPushButton)
-            if button.text() == "Record key/button…"
+            if button.text() == "Record Key…"
         )
         record.click()
         recorder = panel._recorder
         assert isinstance(recorder, _FakeRecorder)
         assert recorder.started_paths == ["/dev/input/event0"]
         assert not record.isEnabled()
-        assert panel._record_status.text().startswith("recording")
+        assert panel._record_status.text().startswith("Press the key")
 
     def test_recorded_code_writes_code_parameter(
         self, qtbot, monkeypatch
@@ -1642,7 +1537,7 @@ class TestInputConfig:
         assert item is not None
         assert item.parameters["CODE"] == "KEY_A"
         assert panel._editors["CODE"][0].text() == "KEY_A"
-        assert panel._record_status.text() == "recorded KEY_A"
+        assert panel._record_status.text() == "Recorded KEY_A"
         assert panel._record_button is not None and panel._record_button.isEnabled()
 
     def test_recorded_after_rebuild_does_not_crash(self, qtbot, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -1668,7 +1563,7 @@ class TestInputConfig:
         assert panel._record_button is not None
         assert panel._record_status is not None
         panel._recorder.recorded.emit("KEY_B")
-        assert panel._record_status.text() == "recorded KEY_B"
+        assert panel._record_status.text() == "Recorded KEY_B"
 
 
 class TestOutputConfig:
@@ -1761,14 +1656,14 @@ class TestOutputConfig:
         record = next(
             button
             for button in panel.findChildren(QPushButton)
-            if button.text() == "Record key/button…"
+            if button.text() == "Record Key…"
         )
         record.click()
         recorder = panel._recorder
         assert isinstance(recorder, _FakeRecorder)
         assert recorder.started_paths is None  # any device: the virtual one has no keys
         assert not record.isEnabled()
-        assert panel._record_status.text().startswith("recording")
+        assert panel._record_status.text().startswith("Press the key")
 
     def test_output_recorded_code_writes_code_parameter(
         self, qtbot, monkeypatch
@@ -1782,5 +1677,5 @@ class TestOutputConfig:
         assert item is not None
         assert item.parameters["CODE"] == "KEY_A"
         assert panel._editors["CODE"][0].text() == "KEY_A"
-        assert panel._record_status.text() == "recorded KEY_A"
+        assert panel._record_status.text() == "Recorded KEY_A"
         assert panel._record_button is not None and panel._record_button.isEnabled()

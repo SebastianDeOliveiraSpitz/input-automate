@@ -7,178 +7,154 @@ from collections.abc import Sequence
 from PySide6.QtCore import (
     QByteArray,
     QMimeData,
+    QModelIndex,
+    QPersistentModelIndex,
+    QRectF,
     QSize,
     Qt,
+    Signal,
 )
-from PySide6.QtGui import (
-    QColor,
-    QPalette,
-)
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QVBoxLayout,
     QWidget,
 )
 
 from input_automation.engine.registry import default_registry
-from input_automation.gui.descriptions import BLOCK_DESCRIPTIONS
-from input_automation.gui.theme import (
-    app_palette,
+from input_automation.gui import icons
+from input_automation.gui.descriptions import (
+    BLOCK_DESCRIPTIONS,
+    BLOCK_GROUPS,
+    block_order,
+    block_style,
 )
+from input_automation.gui.items import paint_icon_tile
+from input_automation.gui.theme import colors
 
 BLOCK_MIME = "application/x-input-automation-block"
+TYPE_ROLE = Qt.ItemDataRole.UserRole  # the engine's name of a block type; None for headings
+
+
+class _RowPainter(QStyledItemDelegate):
+    """Paints headings, and blocks as icon, title and small PLC name."""
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        c = colors()
+        rect = QRectF(option.rect)
+        state = option.state
+        title = str(index.data())
+        type_name = index.data(TYPE_ROLE)
+        font = option.font
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if type_name is None:
+            font.setPointSizeF(font.pointSizeF() * 0.85)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(c.dim)
+            painter.drawText(rect.adjusted(10, 10, -8, 0), left, title)
+        else:
+            if state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(c.control)
+                painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 8, 8)
+            hue = c.hue(BLOCK_GROUPS[block_style(type_name).group])
+            tile = QRectF(rect.left() + 8, rect.center().y() - 13, 26, 26)
+            paint_icon_tile(painter, tile, type_name, hue)
+            painter.setFont(font)
+            painter.setPen(c.text)
+            painter.drawText(rect.adjusted(44, 0, -8, 0), left, title)
+            if type_name.casefold() != title.casefold() and len(type_name) <= 4:
+                font.setPointSizeF(font.pointSizeF() * 0.8)
+                painter.setFont(font)
+                painter.setPen(c.dim)
+                painter.drawText(rect.adjusted(44, 0, -10, 0), right, type_name)
+        painter.restore()
+
+    def sizeHint(
+        self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
+    ) -> QSize:
+        del option
+        return QSize(120, 36 if index.data(TYPE_ROLE) else 34)
 
 
 class BlockPalette(QListWidget):
-    """Draggable list of the block types in the engine registry.
+    """The block types in the engine registry, grouped by purpose.
 
-    Block types are grouped by category (Input, Output, Logic, Timer) with a
-    non-draggable, non-selectable header item per category; within a category
-    types are sorted alphabetically.
+    Drag a block onto the canvas, or double-click it.
     """
 
-    # Order of category headers in the palette (top to bottom). Categories
-    # not listed here are appended alphabetically at the end.
-    CATEGORY_ORDER: list[str] = ["Input", "Output", "Logic", "Timer"]
-
-    # Item data role marking whether an item is a category header or a block
-    # entry; used by refresh_theme() to re-apply the right colors.
-    _ITEM_KIND_ROLE: int = Qt.ItemDataRole.UserRole + 1
-    _KIND_HEADER = "header"
-    _KIND_BLOCK = "block"
-
-    # -- theme-aware colors (issue #20) -----------------------------------
-    # All palette colors are derived from QApplication.palette() so the
-    # header bars and block tints invert correctly when the light/dark theme
-    # is switched. No saturated hardcoded category colors anymore.
+    blockChosen = Signal(str)  # double-clicked block type
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setDragEnabled(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.setSortingEnabled(False)  # we order by category, then by name
-        # No style sheet for the items: it would keep Qt from painting their
-        # background, leaving the light header text on a light list.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setMouseTracking(True)
+        self.setItemDelegate(_RowPainter(self))
+        self.itemActivated.connect(self._activated)
         self._populate()
 
-    # -- population -------------------------------------------------------
-
-    def _category(self, type_name: str) -> str:
-        try:
-            return getattr(default_registry.get(type_name), "category", "Logic")
-        except KeyError:
-            return "Logic"
-
     def _populate(self) -> None:
-        by_category: dict[str, list[str]] = {}
+        groups: dict[str, list[str]] = {group: [] for group in BLOCK_GROUPS}
         for type_name in default_registry.names():
-            by_category.setdefault(self._category(type_name), []).append(type_name)
-        for names in by_category.values():
-            names.sort()
-        for category in self.CATEGORY_ORDER:
-            names = by_category.pop(category, [])
-            if names:
-                self._add_category_header(category)
-                for type_name in names:
-                    self._add_block_item(type_name, category)
-        # Any leftover categories (none expected) appended last, alphabetically.
-        for category in sorted(by_category):
-            names = by_category[category]
-            if names:
-                self._add_category_header(category)
-                for type_name in names:
-                    self._add_block_item(type_name, category)
+            groups[block_style(type_name).group].append(type_name)
+        for group, type_names in groups.items():
+            if not type_names:
+                continue
+            heading = QListWidgetItem(group)
+            heading.setFlags(Qt.ItemFlag.NoItemFlags)
+            heading.setToolTip(f"{group} blocks")
+            self.addItem(heading)
+            for type_name in sorted(type_names, key=block_order):
+                item = QListWidgetItem(block_style(type_name).title)
+                item.setData(TYPE_ROLE, type_name)
+                description = BLOCK_DESCRIPTIONS.get(type_name, "Function block.")
+                item.setToolTip(f"{type_name}: {description}")
+                self.addItem(item)
 
-    def _add_category_header(self, category: str) -> None:
-        item = QListWidgetItem(category)
-        item.setFlags(Qt.ItemFlag.NoItemFlags)
-        font = item.font()
-        font.setBold(True)
-        item.setFont(font)
-        background, foreground = self._header_colors()
-        item.setBackground(background)
-        item.setForeground(foreground)
-        item.setSizeHint(QSize(0, 26))
-        item.setToolTip(f"{category} function blocks")
-        item.setData(self._ITEM_KIND_ROLE, self._KIND_HEADER)
-        self.addItem(item)
+    def _activated(self, item: QListWidgetItem) -> None:
+        if item.data(TYPE_ROLE):
+            self.blockChosen.emit(item.data(TYPE_ROLE))
 
-    def _add_block_item(self, type_name: str, category: str) -> None:
-        item = QListWidgetItem(type_name)
-        item.setData(Qt.ItemDataRole.UserRole, type_name)
-        item.setToolTip(BLOCK_DESCRIPTIONS.get(type_name, f"{type_name} function block."))
-        # Subtle theme-derived tint so blocks visually belong to their group.
-        item.setBackground(self._block_tint())
-        item.setData(self._ITEM_KIND_ROLE, self._KIND_BLOCK)
-        self.addItem(item)
-
-    # -- theme-aware color helpers (issue #20) ----------------------------
-
-    def _header_colors(self) -> tuple[QColor, QColor]:
-        """(background, foreground) for a category header row.
-
-        Uses the theme accent (Highlight) with HighlightedText so the header
-        bar inverts correctly with the light/dark theme switcher.
-        """
-        pal = app_palette()
-        return pal.color(QPalette.ColorRole.Highlight), pal.color(
-            QPalette.ColorRole.HighlightedText
-        )
-
-    def _block_tint(self) -> QColor:
-        """Subtle per-block tint derived from the current theme accent."""
-        color = app_palette().color(QPalette.ColorRole.Highlight)
-        color.setAlpha(22)
-        return color
-
-    def refresh_theme(self) -> None:
-        """Re-apply theme-derived colors to every palette item.
-
-        Call this after the application palette changes (the light/dark theme
-        switcher) so header bars and block tints invert correctly instead of
-        staying coupled to the colors present at construction time.
-        """
-        pal = app_palette()
-        self.setPalette(pal)  # ensure the QListWidget widget itself uses the themed palette
-        self.setAutoFillBackground(True)
-        background, foreground = self._header_colors()
-        tint = self._block_tint()
+    def filter(self, text: str) -> None:
+        """Show only blocks whose name, PLC name or description contains ``text``."""
+        text = text.strip().casefold()
+        heading: QListWidgetItem | None = None
         for index in range(self.count()):
             item = self.item(index)
-            if item is None:
+            type_name = item.data(TYPE_ROLE)
+            if type_name is None:
+                heading = item
+                heading.setHidden(True)
                 continue
-            kind = item.data(self._ITEM_KIND_ROLE)
-            if kind == self._KIND_HEADER:
-                item.setBackground(background)
-                item.setForeground(foreground)
-            elif kind == self._KIND_BLOCK:
-                item.setBackground(tint)
-        # QListWidgetItem.setBackground/setForeground can defer the visual
-        # update until the next natural repaint, leaving the pane showing
-        # stale colors after a theme switch. Force an immediate repaint so
-        # the palette inverts in sync with the rest of the UI (issue #20).
-        self.viewport().update()
-        self.update()
-        # Scrollbars are child widgets that may keep their construction-time
-        # palette; apply the themed palette to both scrollbars so the scroll
-        # bar inverts with the rest of the pane (issue #20).
-        for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
-            if bar is not None:
-                bar.setPalette(pal)
-                bar.setAutoFillBackground(True)
-                bar.update()
+            found = text in f"{item.text()}\n{item.toolTip()}".casefold()
+            item.setHidden(not found)
+            if found and heading is not None:
+                heading.setHidden(False)
 
     def mimeTypes(self) -> list[str]:
         return [BLOCK_MIME, "text/plain"]
 
     def mimeData(self, items: Sequence[QListWidgetItem]) -> QMimeData:
         mime = QMimeData()
-        name = ""
-        for item in items:
-            if isinstance(item, QListWidgetItem) and default_registry.has(item.text()):
-                name = item.text()
-                break
+        name = next((item.data(TYPE_ROLE) for item in items if item.data(TYPE_ROLE)), None)
         if name:
             mime.setData(BLOCK_MIME, QByteArray(name.encode("utf-8")))
             mime.setText(name)
@@ -186,4 +162,30 @@ class BlockPalette(QListWidget):
 
     def selected_block_type(self) -> str | None:
         item = self.currentItem()
-        return item.text() if item is not None else None
+        type_name = item.data(TYPE_ROLE) if item is not None else None
+        return str(type_name) if type_name else None
+
+
+class PaletteSidebar(QWidget):
+    """The palette with a search field above it."""
+
+    def __init__(self, palette: BlockPalette, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sidebar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search blocks")
+        self.search.setClearButtonEnabled(True)
+        self.search.setToolTip("Find a block by name, PLC name or description (Ctrl+F)")
+        self.search.textChanged.connect(palette.filter)
+        self._search_icon = self.search.addAction(
+            icons.icon("search", colors().dim), QLineEdit.ActionPosition.LeadingPosition
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 6, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self.search)
+        layout.addWidget(palette)
+
+    def refresh_theme(self) -> None:
+        self._search_icon.setIcon(icons.icon("search", colors().dim))

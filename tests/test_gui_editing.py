@@ -83,7 +83,7 @@ class TestWiring:
         canvas.add_wire("a", "Q", "b", "IN")
         drag(canvas, port(canvas, "b", "Q", OUT), port(canvas, "a", "IN", IN))
         assert canvas.wires() == [("a", "Q", "b", "IN")]
-        assert "loop" in window.statusBar().currentMessage()
+        assert "loop" in window._toast.text()
 
     def test_occupied_input_is_refused_with_a_reason(
         self, window: CanvasWindow, canvas: BlockCanvas
@@ -91,7 +91,7 @@ class TestWiring:
         canvas.add_wire("a", "Q", "b", "IN")
         drag(canvas, port(canvas, "c", "Q", OUT), port(canvas, "b", "IN", IN))
         assert canvas.wires() == [("a", "Q", "b", "IN")]
-        assert "already wired to a.Q" in window.statusBar().currentMessage()
+        assert "“Input” of b already has a wire" in window._toast.text()
 
     def test_int_output_reaches_float_input(self, canvas: BlockCanvas) -> None:
         canvas.clear()
@@ -301,13 +301,5 @@ class TestRunning:
         canvas.add_wire("a", "Q", "b", "IN")
         canvas.add_wire("b", "Q", "a", "IN")
         window._validate()
-        assert "cycle" in window.statusBar().currentMessage()
+        assert "cycle" in window._toast.text()
 
-
-def test_palette_headers_are_readable(window: CanvasWindow) -> None:
-    """The header background must really be painted, in the light theme too."""
-    palette = window._palette
-    header = palette.item(0)
-    rect = palette.visualItemRect(header)
-    pixel = palette.viewport().grab().toImage().pixelColor(rect.right() - 5, rect.center().y())
-    assert pixel == header.background().color()

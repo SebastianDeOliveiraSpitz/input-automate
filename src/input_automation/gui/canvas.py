@@ -14,13 +14,15 @@ headless engine without opening any device or showing a window.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from PySide6.QtCore import (
-    QEvent,
     QLineF,
+    QPoint,
     QPointF,
+    QRect,
     QRectF,
     Qt,
     Signal,
@@ -30,19 +32,18 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QPainter,
-    QPalette,
     QPen,
+    QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QGraphicsItem,
-    QGraphicsLineItem,
     QGraphicsScene,
     QGraphicsView,
     QWidget,
 )
 
 from input_automation.engine.block import Block
-from input_automation.engine.pins import PinTypeError
+from input_automation.engine.pins import Pin, PinTypeError
 from input_automation.engine.registry import default_registry
 from input_automation.engine.wires import (
     DuplicateWireError,
@@ -54,13 +55,37 @@ from input_automation.engine.wires import (
     WireGraphError,
     WireTypeError,
 )
-from input_automation.gui.items import PORT_MARGIN, BlockItem, WireItem
+from input_automation.gui import icons
+from input_automation.gui.descriptions import block_name, pin_title
+from input_automation.gui.items import (
+    BLOCK_WIDTH,
+    PORT,
+    PORT_MARGIN,
+    TITLE_HEIGHT,
+    BlockItem,
+    CurveItem,
+    WireItem,
+)
 from input_automation.gui.palette import BLOCK_MIME, BlockPalette
-from input_automation.gui.theme import app_palette
-from input_automation.project.pins import PinDirection, can_connect
+from input_automation.gui.theme import colors
+from input_automation.gui.widgets import ZoomBar
+from input_automation.project.pins import PinDirection, PinDType, can_connect
 
-COLUMN_WIDTH = 220  # spacing of automatically placed blocks
-ROW_HEIGHT = 190
+COLUMN_WIDTH = 260  # spacing of automatically placed blocks
+ROW_HEIGHT = 200
+# What pins carry, in words for messages.
+_KINDS = {
+    PinDType.BOOL: "on or off",
+    PinDType.INT: "a whole number",
+    PinDType.FLOAT: "a number",
+    PinDType.STRING: "text",
+}
+GRID = 20  # distance of the background dots; blocks snap to half of it
+
+
+def _snapped(position: QPointF) -> QPointF:
+    step = GRID / 2
+    return QPointF(round(position.x() / step) * step, round(position.y() / step) * step)
 
 
 class _CanvasScene(QGraphicsScene):
@@ -88,6 +113,9 @@ class _CanvasScene(QGraphicsScene):
 
     def mouseReleaseEvent(self, event: Any) -> None:
         super().mouseReleaseEvent(event)
+        for block_id, position in self._canvas.positions().items():
+            if position != self._positions.get(block_id, position):
+                self._canvas.block_item(block_id).setPos(_snapped(position))
         self._canvas._rewire_geometry()
         if self._positions and self._positions != self._canvas.positions():
             self._canvas.layoutChanged.emit()
@@ -110,7 +138,11 @@ class BlockCanvas(QGraphicsView):
         self.setScene(self._scene)
         self.setAcceptDrops(True)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self.setMinimumSize(640, 480)
+        self.setMinimumSize(320, 240)
+        self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+        # Panning works by scrolling or with the middle button.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.viewport().setMouseTracking(True)  # the loose wire end follows the mouse
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
 
@@ -119,9 +151,79 @@ class BlockCanvas(QGraphicsView):
         self._wires: dict[tuple[str, str, str, str], WireItem] = {}
         self._wiring: tuple[str, str] | None = None
         self._rewire: WireItem | None = None
-        self._rubber: QGraphicsLineItem | None = None
+        self._rubber: CurveItem | None = None
         self._auto_pos = QPointF(40, 40)
+        self._live = False
+        self._pan_from: QPoint | None = None
         self._scene.selectionChanged.connect(self._on_selection_changed)
+        self._zoom_bar = ZoomBar(self)
+        self._zoom_bar.zoom_in.connect(lambda: self.zoom(1.25))
+        self._zoom_bar.zoom_out.connect(lambda: self.zoom(0.8))
+        self._zoom_bar.reset.connect(self.original_size)
+        self._zoom_bar.fit.connect(self.show_all)
+
+    # -- view -------------------------------------------------------------
+
+    def zoom(self, factor: float) -> None:
+        """Enlarge the view by ``factor``, within reason."""
+        factor = min(max(self.transform().m11() * factor, 0.25), 3.0) / self.transform().m11()
+        self.scale(factor, factor)
+        self._zoom_bar.set_zoom(self.transform().m11())
+
+    def original_size(self) -> None:
+        self.zoom(1 / self.transform().m11())
+
+    def show_all(self) -> None:
+        """Fit the whole diagram into the view, but do not magnify it."""
+        if not self._items:
+            return
+        area = self._scene.itemsBoundingRect().adjusted(-24, -24, 24, 24)
+        size = self.viewport().size()
+        wanted = min(size.width() / area.width(), size.height() / area.height(), 1.0)
+        self.zoom(wanted / self.transform().m11())
+        self.centerOn(area.center())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._zoom_bar.adjustSize()
+        corner = self.rect().bottomRight() - self._zoom_bar.rect().bottomRight()
+        self._zoom_bar.move(corner - QPoint(16, 16))
+
+    def drawBackground(self, painter: QPainter, rect: QRectF | QRect) -> None:
+        c = colors()
+        painter.fillRect(rect, c.canvas)
+        if self.transform().m11() > 0.4:
+            painter.setPen(QPen(c.grid, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            left, top = (int(v // GRID) * GRID for v in (rect.left(), rect.top()))
+            painter.drawPoints(
+                [
+                    QPointF(x, y)
+                    for x in range(left, int(rect.right()) + 1, GRID)
+                    for y in range(top, int(rect.bottom()) + 1, GRID)
+                ]
+            )
+        if not self._items:
+            self._paint_welcome(painter)
+
+    def _paint_welcome(self, painter: QPainter) -> None:
+        c = colors()
+        painter.save()
+        painter.resetTransform()
+        middle = QPointF(self.viewport().rect().center())
+        icons.render(painter, "blocks", QRectF(middle.x() - 40, middle.y() - 120, 80, 80), c.dim)
+        for text, size, color, y in (
+            ("Build Your Automation", 1.6, c.text, -20),
+            ("Drag blocks here from the left, or double-click them.", 1.0, c.dim, 20),
+            ("Then connect outputs to inputs and press Run.", 1.0, c.dim, 44),
+        ):
+            font = self.font()
+            font.setPointSizeF(font.pointSizeF() * size)
+            font.setBold(size > 1)
+            painter.setFont(font)
+            painter.setPen(color)
+            line = QRectF(0, middle.y() + y, self.viewport().width(), 32)
+            painter.drawText(line, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
 
     # -- palette ----------------------------------------------------------
 
@@ -186,6 +288,7 @@ class BlockCanvas(QGraphicsView):
             parameters=parameters,
         )
         item._canvas = self
+        first = not self._items
         if pos is None:
             pos = self._auto_pos
             self._auto_pos = pos + QPointF(COLUMN_WIDTH, 0)
@@ -194,8 +297,50 @@ class BlockCanvas(QGraphicsView):
         item.setPos(pos)
         self._scene.addItem(item)
         self._items[block_id] = item
+        if first:
+            self.viewport().update()  # the welcome text goes away
         self.graphChanged.emit()
         return item
+
+    def add_block_in_view(self, type_name: str) -> None:
+        """Add a block near the middle of what is visible, not on top of another."""
+        position = _snapped(
+            self.mapToScene(self.viewport().rect().center()) - QPointF(BLOCK_WIDTH / 2, 60)
+        )
+        while any(item.pos() == position for item in self._items.values()):
+            position += QPointF(GRID, GRID)
+        self._select_only(self.add_block(type_name, pos=position))
+
+    def rename_block(self, block_id: str, name: str) -> None:
+        """Give a block another id. Raise :class:`WireGraphError` if it is not usable."""
+        item = self.block_item(block_id)
+        new_id = "_".join(name.split())
+        if new_id == block_id:
+            return
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", new_id):
+            raise WireGraphError("a name has letters, digits and spaces, and starts with a letter")
+        if new_id in self._items:
+            raise WireGraphError(f"there is already a block named {new_id}")
+        wires = list(self._wires)
+        for key in wires:
+            if block_id in (key[0], key[2]):
+                self._remove_wire(key)
+        self._items = {new_id if key == block_id else key: it for key, it in self._items.items()}
+        item.block_id = new_id
+        for src, src_pin, dst, dst_pin in wires:
+            if block_id in (src, dst):
+                src, dst = (new_id if it == block_id else it for it in (src, dst))
+                self.add_wire(src, src_pin, dst, dst_pin)
+        item.refresh_tooltip()
+        item.update()
+        self.graphChanged.emit()
+
+    def parameters_changed(self) -> None:
+        """Show edited parameters on the blocks."""
+        for item in self._items.values():
+            item.relayout()
+        self._rewire_geometry()
+        self.graphChanged.emit()
 
     def remove_block(self, block_id: str) -> None:
         item = self.block_item(block_id)
@@ -262,6 +407,7 @@ class BlockCanvas(QGraphicsView):
         )
         self._scene.addItem(wire)
         self._wires[key] = wire
+        self._wiring_changed(key)
         self.graphChanged.emit()
         return wire
 
@@ -269,20 +415,63 @@ class BlockCanvas(QGraphicsView):
         wire = self._wires.pop(key, None)
         if wire is not None:
             self._scene.removeItem(wire)
+            self._wiring_changed(key)
             self.graphChanged.emit()
+
+    def _wiring_changed(self, key: tuple[str, str, str, str]) -> None:
+        """Let both ends of a new or removed wire show it."""
+        for block_id in (key[0], key[2]):
+            self._items[block_id].relayout()
+        self._rewire_geometry()
+
+    def wired_pins(self, block_id: str) -> set[tuple[PinDirection, str]]:
+        """The pins of a block that have a wire."""
+        found = {(PinDirection.OUTPUT, key[1]) for key in self._wires if key[0] == block_id}
+        return found | {(PinDirection.INPUT, key[3]) for key in self._wires if key[2] == block_id}
+
+    def accepts_wire(self, block_id: str, pin: Pin, direction: PinDirection) -> bool:
+        """Whether the wire being drawn could end at this pin."""
+        if self._wiring is None or direction is not PinDirection.INPUT:
+            return False
+        source, source_pin = self._wiring
+        return (
+            block_id != source
+            and can_connect(self._items[source].output_pin(source_pin).dtype, pin.dtype)
+            and (direction, pin.name) not in self.wired_pins(block_id)
+            and not self._leads_to(block_id, source)
+        )
 
     def _connect(self, src_block: str, src_pin: str, dst_block: str, dst_pin: str) -> bool:
         """Add a wire the user drew; tell them if it is not possible."""
         try:
             if self._leads_to(dst_block, src_block):
                 raise WireCycleError(
-                    f"{src_block} already depends on {dst_block}: a wire back would be a loop"
+                    f"this would be a loop: {self._name(src_block)} already depends on "
+                    f"{self._name(dst_block)}"
+                )
+            if (PinDirection.INPUT, dst_pin) in self.wired_pins(dst_block):
+                raise InputAlreadyDrivenError(
+                    f"“{self._pin_name(dst_block, dst_pin)}” of {self._name(dst_block)} already "
+                    "has a wire; delete that wire first"
+                )
+            source = self._items[src_block].output_pin(src_pin)
+            target = self._items[dst_block].input_pin(dst_pin)
+            if not can_connect(source.dtype, target.dtype):
+                raise WireTypeError(
+                    f"“{self._pin_name(src_block, src_pin)}” gives {_KINDS[source.dtype]}, but "
+                    f"“{self._pin_name(dst_block, dst_pin)}” needs {_KINDS[target.dtype]}"
                 )
             self.add_wire(src_block, src_pin, dst_block, dst_pin)
         except WireGraphError as exc:
             self.wiringRefused.emit(str(exc))
             return False
         return True
+
+    def _name(self, block_id: str) -> str:
+        return block_name(self._items[block_id].type_name, block_id)
+
+    def _pin_name(self, block_id: str, pin_name: str) -> str:
+        return pin_title(self._items[block_id].type_name, pin_name)
 
     def _leads_to(self, start: str, target: str) -> bool:
         """Whether signals from block ``start`` reach block ``target``."""
@@ -336,7 +525,8 @@ class BlockCanvas(QGraphicsView):
 
     def ports_at(self, scene_pos: QPointF) -> list[tuple[str, str, PinDirection]]:
         """Ports at or right next to ``scene_pos``, topmost block first."""
-        margin = QPointF(PORT_MARGIN, PORT_MARGIN)
+        reach = PORT_MARGIN + PORT / 2  # ports stick out of their block
+        margin = QPointF(reach, reach)
         found: list[tuple[str, str, PinDirection]] = []
         for item in self._scene.items(QRectF(scene_pos - margin, scene_pos + margin)):
             if isinstance(item, BlockItem):
@@ -350,19 +540,19 @@ class BlockCanvas(QGraphicsView):
         self._wiring = (src_block, src_pin)
         item = self._items[src_block]
         start = item.port_scene_pos(src_pin, PinDirection.OUTPUT)
-        rubber = QGraphicsLineItem(QLineF(start, start))
-        rubber.setPen(
-            QPen(app_palette().color(QPalette.ColorRole.Highlight), 1.6, Qt.PenStyle.DashLine)
-        )
+        rubber = CurveItem(QLineF(start, start))
+        rubber.setPen(QPen(colors().accent, 2.5))
         rubber.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
         self._scene.addItem(rubber)
         self._rubber = rubber
+        self._scene.update()  # highlights the pins that fit
 
     def _cancel_wiring(self) -> None:
         self._wiring = None
         if self._rubber is not None:
             self._scene.removeItem(self._rubber)
             self._rubber = None
+            self._scene.update()
 
     def dragEnterEvent(self, event: Any) -> None:
         if event.mimeData().hasFormat(BLOCK_MIME):
@@ -382,12 +572,18 @@ class BlockCanvas(QGraphicsView):
             data = mime.data(BLOCK_MIME)
             type_name = data.data().decode("utf-8") if not data.isEmpty() else ""
             if type_name and default_registry.has(type_name):
-                self.add_block(type_name, pos=self.mapToScene(event.position().toPoint()))
+                middle = QPointF(BLOCK_WIDTH / 2, TITLE_HEIGHT / 2)
+                position = self.mapToScene(event.position().toPoint()) - middle
+                self._select_only(self.add_block(type_name, pos=_snapped(position)))
             event.acceptProposedAction()
         else:
             super().dropEvent(event)
 
     def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._pan_from = event.position().toPoint()
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
@@ -410,6 +606,16 @@ class BlockCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: Any) -> None:
+        if self._pan_from is not None:
+            here = event.position().toPoint()
+            moved = here - self._pan_from
+            self._pan_from = here
+            for bar, distance in (
+                (self.horizontalScrollBar(), moved.x()),
+                (self.verticalScrollBar(), moved.y()),
+            ):
+                bar.setValue(bar.value() - distance)
+            return
         if self._wiring is not None and self._rubber is not None:
             item = self._items[self._wiring[0]]
             start = item.port_scene_pos(self._wiring[1], PinDirection.OUTPUT)
@@ -445,6 +651,10 @@ class BlockCanvas(QGraphicsView):
             self.wiringRefused.emit("a block cannot be wired to itself")
 
     def mouseReleaseEvent(self, event: Any) -> None:
+        if self._pan_from is not None:
+            self._pan_from = None
+            self.viewport().unsetCursor()
+            return
         if self._wiring is None:
             super().mouseReleaseEvent(event)
             return
@@ -459,20 +669,18 @@ class BlockCanvas(QGraphicsView):
         if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             super().wheelEvent(event)
             return
-        factor = 1.0015 ** event.angleDelta().y()
-        if 0.2 <= self.transform().m11() * factor <= 4.0:
-            self.scale(factor, factor)
+        self.zoom(1.0015 ** event.angleDelta().y())
         event.accept()
 
-    def changeEvent(self, event: QEvent) -> None:
-        if event.type() == QEvent.Type.PaletteChange:
-            for wire in self._wires.values():
-                wire.refresh_pen()
-        super().changeEvent(event)
+    def refresh_theme(self) -> None:
+        for wire in self._wires.values():
+            wire.refresh_pen()
+        self._scene.update()
+        self.viewport().update()
 
     def keyPressEvent(self, event: Any) -> None:
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            self._delete_selected()
+            self.delete_selected()
             return
         if event.key() == Qt.Key.Key_Escape:
             self._cancel_wiring()
@@ -480,7 +688,7 @@ class BlockCanvas(QGraphicsView):
             return
         super().keyPressEvent(event)
 
-    def _delete_selected(self) -> None:
+    def delete_selected(self) -> None:
         for item in list(self._scene.selectedItems()):
             if isinstance(item, WireItem):
                 self._remove_wire(item.key)
@@ -505,6 +713,17 @@ class BlockCanvas(QGraphicsView):
 
     # -- live pin values --------------------------------------------------
 
+    def is_live(self) -> bool:
+        return self._live
+
+    def set_live(self, live: bool) -> None:
+        """Show the values of the running engine, or the plain diagram."""
+        self._live = live
+        if not live:
+            for wire in self._wires.values():
+                wire.set_on(False)
+        self.viewport().update()
+
     def refresh_pin_values(self, graph: WireGraph) -> None:
         """Write ``graph``'s current pin values onto the block items.
 
@@ -524,7 +743,9 @@ class BlockCanvas(QGraphicsView):
             for name, pin in block.outputs.items():
                 values[(PinDirection.OUTPUT, name)] = pin.value
             item.set_pin_values(values)
-            item.update()
+        for wire in self._wires.values():
+            source = self._items[wire.src_block]
+            wire.set_on(self._live and source.pin_value(PinDirection.OUTPUT, wire.src_pin) is True)
 
     # -- engine round trip ------------------------------------------------
 
@@ -584,7 +805,7 @@ class BlockCanvas(QGraphicsView):
             next_y[column] = max(next_y.get(column, 40), item.sceneBoundingRect().bottom() + 40)
         for wire in graph.wires():
             self.add_wire(wire.src_block, wire.src_pin, wire.dst_block, wire.dst_pin)
-        self.centerOn(self._scene.itemsBoundingRect().center())
+        self.show_all()
 
 
 class _CanvasViewport(QWidget):

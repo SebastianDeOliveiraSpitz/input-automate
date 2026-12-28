@@ -2,53 +2,57 @@
 
 from __future__ import annotations
 
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import (
-    QPointF,
-    QRectF,
-    Qt,
-)
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import (
+    QColor,
     QFont,
+    QFontMetricsF,
     QPainter,
     QPainterPath,
     QPainterPathStroker,
-    QPalette,
     QPen,
 )
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsLineItem,
     QGraphicsRectItem,
-    QStyle,
     QStyleOptionGraphicsItem,
     QWidget,
 )
 
 from input_automation.engine.pins import Pin
-from input_automation.gui.theme import (
-    app_palette,
-    body_background,
-    border_color,
-    input_pin_color,
-    output_pin_color,
-    pin_label_color,
-    title_background,
+from input_automation.gui import icons
+from input_automation.gui.descriptions import (
+    BLOCK_DESCRIPTIONS,
+    BLOCK_GROUPS,
+    block_name,
+    block_style,
+    format_value,
+    pin_title,
 )
-from input_automation.project.pins import PinDirection
+from input_automation.gui.theme import colors
+from input_automation.project.pins import PinDirection, PinDType
 
 if TYPE_CHECKING:
     from input_automation.gui.canvas import BlockCanvas
 
 
-BLOCK_WIDTH = 160
-TITLE_HEIGHT = 26
-PIN_ROW = 22
+BLOCK_WIDTH = 190
+TITLE_HEIGHT = 42
+PIN_ROW = 24
 PORT = 10
 PORT_MARGIN = 6  # how far next to a port a click still counts
 WIRE_HIT_WIDTH = 12
-PAD = 6
+PAD = 7
+RADIUS = 12
+SHADOW = 4  # room around a block for its shadow and ports
+
+# Settings that are only shown on a block when they differ from the default.
+# The Properties panel always shows them.
+_RARE_SETTINGS = {"DT", "DEVICE", "UNIT", "TEMPLATE", "REFERENCE"}
 
 
 def format_pin_value(value: bool | int | float | str | None) -> str:
@@ -81,12 +85,14 @@ class BlockItem(QGraphicsRectItem):
         self._pin_values: dict[
             tuple[PinDirection, str], bool | int | float | str | None
         ] = {}
+        self._rows: list[tuple[Pin | None, Pin | None]] = []
+        self._wired: set[tuple[PinDirection, str]] = set()
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsMovable
             | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsFocusable
         )
-        self._relayout()
+        self.relayout()
         self.setToolTip(self._block_tooltip())
 
     def source_of(self, input_name: str) -> str | None:
@@ -98,10 +104,33 @@ class BlockItem(QGraphicsRectItem):
 
     # -- geometry ---------------------------------------------------------
 
-    def _relayout(self) -> None:
-        count = max(len(self.input_pins), len(self.output_pins), 1)
-        height = TITLE_HEIGHT + PAD + count * PIN_ROW + PAD
-        self.setRect(0, 0, BLOCK_WIDTH, max(height, 70))
+    def relayout(self) -> None:
+        """Arrange the pins: first signals, then one row for each setting."""
+        if self._canvas is not None:
+            self._wired = self._canvas.wired_pins(self.block_id)
+        signals = [pin for pin in self.input_pins if self._is_signal(pin)]
+        settings = [
+            pin for pin in self.input_pins if not self._is_signal(pin) and self._is_shown(pin)
+        ]
+        self._rows = list(zip_longest(signals, self.output_pins))
+        self._rows += [(pin, None) for pin in settings]
+        self.prepareGeometryChange()
+        self.setRect(0, 0, BLOCK_WIDTH, TITLE_HEIGHT + 2 * PAD + len(self._rows) * PIN_ROW)
+        self.update()
+
+    @staticmethod
+    def _is_signal(pin: Pin) -> bool:
+        """Whether a pin is there to be wired, rather than set once."""
+        return pin.value is None or pin.dtype is PinDType.BOOL
+
+    def _is_shown(self, pin: Pin) -> bool:
+        if pin.name not in _RARE_SETTINGS or (PinDirection.INPUT, pin.name) in self._wired:
+            return True
+        return self.parameters.get(pin.name, pin.value) != pin.value
+
+    def boundingRect(self) -> QRectF:
+        margin = SHADOW + PORT / 2
+        return self.rect().adjusted(-margin, -margin, margin, margin)
 
     def setPos(self, *args: Any) -> None:
         super().setPos(*args)
@@ -129,30 +158,40 @@ class BlockItem(QGraphicsRectItem):
                 return pin
         raise KeyError(f"block {self.block_id!r}: no output pin {name!r}")
 
-    def _pin_center_y(self, index: int, count: int) -> float:
-        return TITLE_HEIGHT + PAD + index * PIN_ROW + PIN_ROW / 2
-
     def port_rect(self, pin_name: str, direction: PinDirection) -> QRectF:
-        """Port rect in item coordinates."""
-        pins = self.input_pins if direction is PinDirection.INPUT else self.output_pins
-        index = next((i for i, pin in enumerate(pins) if pin.name == pin_name), None)
-        if index is None:
+        """Port rect in item coordinates, centered on the edge of the block."""
+        side = 0 if direction is PinDirection.INPUT else 1
+        pins = self.output_pins if side else self.input_pins
+        if all(pin.name != pin_name for pin in pins):
             raise KeyError(f"block {self.block_id!r}: no {direction.value} pin {pin_name!r}")
-        y = self._pin_center_y(index, len(pins)) - PORT / 2
-        x = 0.0 if direction is PinDirection.INPUT else BLOCK_WIDTH - PORT
-        return QRectF(x, y, PORT, PORT)
+        y = TITLE_HEIGHT / 2  # of pins without a row
+        for index, row in enumerate(self._rows):
+            pin = row[side]
+            if pin is not None and pin.name == pin_name:
+                y = self._row_y(index)
+        return QRectF(side * BLOCK_WIDTH - PORT / 2, y - PORT / 2, PORT, PORT)
+
+    @staticmethod
+    def _row_y(index: int) -> float:
+        """Vertical center of a row."""
+        return TITLE_HEIGHT + PAD + (index + 0.5) * PIN_ROW
+
+    def _ports(self) -> list[tuple[Pin, PinDirection]]:
+        """Pins that can be wired. No block has a text output, so text cannot."""
+        return [
+            (pin, direction)
+            for row in self._rows
+            for pin, direction in zip(row, (PinDirection.INPUT, PinDirection.OUTPUT), strict=True)
+            if pin is not None and pin.dtype is not PinDType.STRING
+        ]
 
     def port_at(self, position: QPointF) -> tuple[str, PinDirection] | None:
         """The port at or right next to ``position`` (item coordinates)."""
         margin = PORT_MARGIN
-        for direction, pins in (
-            (PinDirection.INPUT, self.input_pins),
-            (PinDirection.OUTPUT, self.output_pins),
-        ):
-            for pin in pins:
-                area = self.port_rect(pin.name, direction)
-                if area.adjusted(-margin, -margin, margin, margin).contains(position):
-                    return pin.name, direction
+        for pin, direction in self._ports():
+            area = self.port_rect(pin.name, direction)
+            if area.adjusted(-margin, -margin, margin, margin).contains(position):
+                return pin.name, direction
         return None
 
     def port_scene_pos(self, pin_name: str, direction: PinDirection) -> QPointF:
@@ -166,7 +205,7 @@ class BlockItem(QGraphicsRectItem):
         if values == self._pin_values:
             return
         self._pin_values = dict(values)
-        self.setToolTip(self._block_tooltip())
+        self.refresh_tooltip()
         self.update()
 
     def pin_value(
@@ -183,59 +222,102 @@ class BlockItem(QGraphicsRectItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        del widget  # unused
+        del option, widget  # unused
+        c = colors()
         rect = self.rect()
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        palette = app_palette()
+        style = block_style(self.type_name)
 
-        title = QRectF(0, 0, rect.width(), TITLE_HEIGHT)
-        painter.fillRect(title, title_background(palette, selected))
-        font = QFont()
-        font.setBold(True)
-        painter.setFont(font)
-        painter.setPen(QPen(palette.color(QPalette.ColorRole.ButtonText)))
-        painter.drawText(
-            title.adjusted(8, 0, -8, 0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            f"{self.type_name}  ·  {self.block_id}",
-        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        shade = QColor(0, 0, 0, 40 if c.dark else 14)
+        painter.setBrush(shade)
+        for spread in range(SHADOW, 0, -2):
+            shadow = rect.adjusted(-spread / 2, 0, spread / 2, spread)
+            painter.drawRoundedRect(shadow, RADIUS + 1, RADIUS + 1)
+        painter.setBrush(c.card)
+        painter.setPen(QPen(c.accent, 2) if self.isSelected() else QPen(c.border, 1))
+        painter.drawRoundedRect(rect, RADIUS, RADIUS)
 
-        body = QRectF(0, TITLE_HEIGHT, rect.width(), rect.height() - TITLE_HEIGHT)
-        painter.fillRect(body, body_background(palette))
-        painter.setPen(QPen(border_color(palette), 1.0))
-        painter.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
-        painter.drawLine(0, TITLE_HEIGHT, int(rect.width()), TITLE_HEIGHT)
+        hue = c.hue(BLOCK_GROUPS[style.group])
+        paint_icon_tile(painter, QRectF(10, 8, 26, 26), self.type_name, hue)
+        name = block_name(self.type_name, self.block_id)
+        numbered = name.startswith(style.title)
+        bold, small = _font(1.0, bold=True), _font(0.8)
+        title = QRectF(44, 8, rect.width() - 54, 26)
+        if numbered:
+            _text(painter, title, name, bold, c.text)
+        else:  # a name of its own, with the kind of block below
+            _text(painter, title.adjusted(0, -4, 0, -10), name, bold, c.text)
+            _text(painter, title.adjusted(0, 13, 0, 4), style.title, small, c.dim)
+        painter.setPen(QPen(c.border, 1))
+        painter.drawLine(QPointF(1, TITLE_HEIGHT), QPointF(rect.width() - 1, TITLE_HEIGHT))
 
-        painter.setFont(QFont())
-        painter.setPen(QPen(pin_label_color(palette)))
-        for index, pin in enumerate(self.input_pins):
-            y = self._pin_center_y(index, len(self.input_pins))
-            painter.fillRect(
-                QRectF(1.5, y - PORT / 2, PORT, PORT), input_pin_color(palette)
-            )
-            painter.drawText(
-                QRectF(14, y - 10, rect.width() - 18, 20),
-                Qt.AlignmentFlag.AlignVCenter,
-                self._pin_label(PinDirection.INPUT, pin.name),
-            )
-        for index, pin in enumerate(self.output_pins):
-            y = self._pin_center_y(index, len(self.output_pins))
-            painter.fillRect(
-                QRectF(BLOCK_WIDTH - PORT - 1.5, y - PORT / 2, PORT, PORT),
-                output_pin_color(palette),
-            )
-            painter.drawText(
-                QRectF(2, y - 10, BLOCK_WIDTH - PORT - 6, 20),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                self._pin_label(PinDirection.OUTPUT, pin.name),
-            )
+        label = _font(0.9)
+        for index, (left, right) in enumerate(self._rows):
+            row = QRectF(13, self._row_y(index) - PIN_ROW / 2, rect.width() - 26, PIN_ROW)
+            if right is not None:
+                text = self._pin_label(PinDirection.OUTPUT, right)
+                _text(painter, row, text, label, c.text, Qt.AlignmentFlag.AlignRight)
+                row.setRight(row.right() - QFontMetricsF(label).horizontalAdvance(text) - 8)
+            if left is not None:
+                text = pin_title(self.type_name, left.name)
+                _text(painter, row, text, label, c.text if self._is_signal(left) else c.dim)
+                row.setLeft(row.left() + QFontMetricsF(label).horizontalAdvance(text) + 8)
+                value, missing = self._input_text(left)
+                color = c.hue("orange") if missing else c.text
+                side = Qt.AlignmentFlag.AlignLeft if right else Qt.AlignmentFlag.AlignRight
+                _text(painter, row, value, label, color, side)
+        for pin, direction in self._ports():
+            self._paint_port(painter, pin, direction)
 
-    def _pin_label(self, direction: PinDirection, pin_name: str) -> str:
-        """``pin_name`` plus its live value, e.g. ``IN1 true`` or ``Q false``."""
-        value = self._pin_values.get((direction, pin_name))
-        if value is None:
-            return pin_name
-        return f"{pin_name} {format_pin_value(value)}"
+    def _paint_port(self, painter: QPainter, pin: Pin, direction: PinDirection) -> None:
+        """A ring; filled if wired, green while the signal is on."""
+        c = colors()
+        area = self.port_rect(pin.name, direction)
+        wired = (direction, pin.name) in self._wired
+        color = c.dim if pin.dtype is PinDType.BOOL else c.hue("teal")
+        if self._live_value(direction, pin.name) is True:
+            color, wired = c.live, True
+        if self._canvas is not None and self._canvas.accepts_wire(self.block_id, pin, direction):
+            color, wired = c.accent, True
+            area.adjust(-2, -2, 2, 2)
+        painter.setPen(QPen(c.card, 1))  # hides the border of the block
+        painter.setBrush(c.card)
+        painter.drawEllipse(area.adjusted(-1, -1, 1, 1))
+        painter.setPen(QPen(color, 1.8))
+        painter.setBrush(_mixed(color, c.card) if wired else c.card)
+        painter.drawEllipse(area.adjusted(1, 1, -1, -1))
+
+    def _live_value(
+        self, direction: PinDirection, pin_name: str
+    ) -> bool | int | float | str | None:
+        """The pin's value, but only while the engine runs."""
+        if self._canvas is None or not self._canvas.is_live():
+            return None
+        return self._pin_values.get((direction, pin_name))
+
+    def _pin_label(self, direction: PinDirection, pin: Pin) -> str:
+        """Title of a pin plus, while running, its number. On/off is shown by the port."""
+        title = pin_title(self.type_name, pin.name)
+        value = self._live_value(direction, pin.name)
+        if value is None or isinstance(value, bool):
+            return title
+        return f"{title}  {format_value(pin.name, value)}"
+
+    def _input_text(self, pin: Pin) -> tuple[str, bool]:
+        """Value to show next to an input pin, and whether it still has to be set."""
+        value = self._live_value(PinDirection.INPUT, pin.name)
+        if value is None and (PinDirection.INPUT, pin.name) not in self._wired:
+            value = self.parameters.get(pin.name, pin.value)
+        if pin.name == "CODE" and not value:
+            return "not set", True
+        if pin.name == "REGION" and not value:
+            return "whole screen", False
+        if value is None or isinstance(value, bool):
+            return "", False
+        return format_value(pin.name, value), False
+
+    def refresh_tooltip(self) -> None:
+        self.setToolTip(self._block_tooltip())
 
     def _block_tooltip(self) -> str:
         """Tooltip text: block identity, pins with dtypes, and live values.
@@ -245,6 +327,8 @@ class BlockItem(QGraphicsRectItem):
         are reported here instead of as per-pin hover tips.
         """
         lines = [f"{self.type_name} · {self.block_id}"]
+        if self.type_name in BLOCK_DESCRIPTIONS:
+            lines.append(BLOCK_DESCRIPTIONS[self.type_name])
         if self.input_pins:
             parts = [f"{pin.name} ({pin.dtype.value})" for pin in self.input_pins]
             lines.append("inputs: " + ", ".join(parts))
@@ -271,7 +355,88 @@ class BlockItem(QGraphicsRectItem):
         return super().itemChange(change, value)
 
 
-class WireItem(QGraphicsLineItem):
+def _font(scale: float, *, bold: bool = False) -> QFont:
+    font = QFont()
+    font.setPointSizeF(font.pointSizeF() * scale)
+    font.setBold(bold)
+    return font
+
+
+def _text(
+    painter: QPainter,
+    area: QRectF,
+    text: str,
+    font: QFont,
+    color: QColor,
+    align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft,
+) -> None:
+    """One line of text, shortened to fit."""
+    painter.setFont(font)
+    painter.setPen(color)
+    text = QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, area.width() + 1)
+    flags = align | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextDontClip
+    painter.drawText(area, int(flags), text)
+
+
+def _mixed(color: QColor, background: QColor) -> QColor:
+    """``color`` as it looks on ``background``, without transparency."""
+    a = color.alphaF()
+    return QColor.fromRgbF(
+        color.redF() * a + background.redF() * (1 - a),
+        color.greenF() * a + background.greenF() * (1 - a),
+        color.blueF() * a + background.blueF() * (1 - a),
+    )
+
+
+def paint_icon_tile(painter: QPainter, area: QRectF, type_name: str, hue: QColor) -> None:
+    """The icon of a block type on a softly tinted square."""
+    tint = QColor(hue)
+    tint.setAlphaF(0.16)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(tint)
+    painter.drawRoundedRect(area, 7, 7)
+    inset = (area.width() - icons.SIZE) / 2
+    icons.render(painter, type_name, area.adjusted(inset, inset, -inset, -inset), hue)
+
+
+class CurveItem(QGraphicsLineItem):
+    """A line drawn as a curve that leaves and arrives horizontally."""
+
+    def _curve(self) -> QPainterPath:
+        start, end = self.line().p1(), self.line().p2()
+        reach = QPointF(min(max(abs(end.x() - start.x()) / 2, 40), 160), 0)
+        path = QPainterPath(start)
+        path.cubicTo(start + reach, end - reach, end)
+        return path
+
+    def setLine(self, line: QLineF) -> None:  # type: ignore[override]
+        if line != self.line():
+            self.prepareGeometryChange()
+            super().setLine(line)
+
+    def shape(self) -> QPainterPath:
+        """A wider area than the thin line, so that wires can be hit."""
+        stroker = QPainterPathStroker()
+        stroker.setWidth(WIRE_HIT_WIDTH)
+        return stroker.createStroke(self._curve())
+
+    def boundingRect(self) -> QRectF:
+        half = WIRE_HIT_WIDTH / 2
+        return self._curve().boundingRect().adjusted(-half, -half, half, half)
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionGraphicsItem,
+        widget: QWidget | None = None,
+    ) -> None:
+        del option, widget  # unused
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(self.pen())
+        painter.drawPath(self._curve())
+
+
+class WireItem(CurveItem):
     """One directed wire: src block/pin -> dst block/pin."""
 
     def __init__(
@@ -286,6 +451,7 @@ class WireItem(QGraphicsLineItem):
         self.src_pin = src_pin
         self.dst_block = dst_block
         self.dst_pin = dst_pin
+        self._on = False
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setZValue(-1)  # behind the blocks
         self.setToolTip(f"{src_block}.{src_pin} → {dst_block}.{dst_pin}")
@@ -295,29 +461,20 @@ class WireItem(QGraphicsLineItem):
     def key(self) -> tuple[str, str, str, str]:
         return (self.src_block, self.src_pin, self.dst_block, self.dst_pin)
 
-    def shape(self) -> QPainterPath:
-        """A wider area than the thin line, so that wires can be hit."""
-        path = QPainterPath(self.line().p1())
-        path.lineTo(self.line().p2())
-        stroker = QPainterPathStroker()
-        stroker.setWidth(WIRE_HIT_WIDTH)
-        return stroker.createStroke(path)
-
-    def boundingRect(self) -> QRectF:
-        half = WIRE_HIT_WIDTH / 2
-        line = QRectF(self.line().p1(), self.line().p2()).normalized()
-        return line.adjusted(-half, -half, half, half)
+    def set_on(self, on: bool) -> None:
+        """Highlight the wire while its signal is on."""
+        if on != self._on:
+            self._on = on
+            self.refresh_pen()
 
     def refresh_pen(self) -> None:
-        selected = self.isSelected()
-        palette = app_palette()
-        color = (
-            palette.color(QPalette.ColorRole.Highlight)
-            if selected
-            else palette.color(QPalette.ColorRole.Mid)
-        )
-        width = 2.6 if selected else 1.6
-        self.setPen(QPen(color, width))
+        c = colors()
+        if self.isSelected():
+            self.setPen(QPen(c.accent, 3))
+        elif self._on:
+            self.setPen(QPen(c.live, 2.5))
+        else:
+            self.setPen(QPen(_mixed(c.dim, c.canvas), 2))
 
     def itemChange(
         self, change: QGraphicsItem.GraphicsItemChange, value: Any
