@@ -50,7 +50,7 @@ from input_automation.gui.region_picker import (
     grab_behind,
 )
 from input_automation.gui.theme import colors
-from input_automation.gui.widgets import Switch, WheelGuard
+from input_automation.gui.widgets import FormGuard, Switch
 from input_automation.io.evdev import code_names
 from input_automation.io.uinput import DEFAULT_DEVICE
 from input_automation.project.pins import PinDType
@@ -116,7 +116,7 @@ class PropertiesPanel(QWidget):
         self._fail_slot: Callable[[str], None] | None = None
         self._recording = False
         self._forget_rows()
-        self._wheel_guard = WheelGuard(self)
+        self._form_guard = FormGuard(self)
         self.setObjectName("sidebar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
 
@@ -276,9 +276,12 @@ class PropertiesPanel(QWidget):
         else:
             self._add_editor_rows(template, *template.inputs)
         for kind in (QComboBox, QAbstractSpinBox):
-            for editor in self.findChildren(kind):
-                editor.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-                editor.installEventFilter(self._wheel_guard)
+            for field in self.findChildren(kind):
+                field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                field.installEventFilter(self._form_guard)
+        for edit in self.findChildren(QLineEdit):
+            if edit is not self._name:
+                edit.installEventFilter(self._form_guard)
 
     def _label(self, pin_name: str) -> QLabel:
         assert self._block is not None

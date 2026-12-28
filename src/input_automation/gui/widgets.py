@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QMouseEvent, QPainter, QPaintEvent
+from PySide6.QtGui import QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -76,14 +76,28 @@ class Switch(QCheckBox):
         painter.end()
 
 
-class WheelGuard(QObject):
-    """Keeps scrolling through a form from changing the values under the mouse."""
+class FormGuard(QObject):
+    """Makes the fields of a form behave as part of the window.
+
+    Scrolling through the form does not change the values under the mouse, and
+    undo works on the diagram rather than on the text of a single field.
+    """
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if (
             event.type() == QEvent.Type.Wheel
             and isinstance(watched, QWidget)
             and not watched.hasFocus()
+        ):
+            event.ignore()
+            return True
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and isinstance(event, QKeyEvent)
+            and (
+                event.matches(QKeySequence.StandardKey.Undo)
+                or event.matches(QKeySequence.StandardKey.Redo)
+            )
         ):
             event.ignore()
             return True

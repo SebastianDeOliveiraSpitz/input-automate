@@ -15,8 +15,8 @@ headless engine without opening any device or showing a window.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Iterable, Mapping
+from typing import Any, NamedTuple
 
 from PySide6.QtCore import (
     QLineF,
@@ -24,10 +24,12 @@ from PySide6.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSizeF,
     Qt,
     Signal,
 )
 from PySide6.QtGui import (
+    QContextMenuEvent,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
@@ -83,6 +85,20 @@ _KINDS = {
 GRID = 20  # distance of the background dots; blocks snap to half of it
 
 
+class BlockState(NamedTuple):
+    block_id: str
+    type_name: str
+    position: tuple[float, float]
+    parameters: tuple[tuple[str, Any], ...]
+
+
+class DiagramState(NamedTuple):
+    """Everything that makes up a diagram, to compare and restore."""
+
+    blocks: tuple[BlockState, ...]
+    wires: tuple[tuple[str, str, str, str], ...]
+
+
 def _snapped(position: QPointF) -> QPointF:
     step = GRID / 2
     return QPointF(round(position.x() / step) * step, round(position.y() / step) * step)
@@ -129,6 +145,7 @@ class BlockCanvas(QGraphicsView):
     layoutChanged = Signal()  # only block positions
     wiringRefused = Signal(str)  # reason why a wire was not drawn
     selectionChanged = Signal()
+    menuRequested = Signal(QPoint)  # right click, at this place on the screen
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -273,10 +290,7 @@ class BlockCanvas(QGraphicsView):
         to an engine :class:`~input_automation.engine.wires.WireGraph`.
         """
         if block_id is None:
-            n = 1
-            while f"{type_name}{n}" in self._items:
-                n += 1
-            block_id = f"{type_name}{n}"
+            block_id = self.free_id(type_name)
         if block_id in self._items:
             raise UnknownBlockError(f"block {block_id!r} already on canvas")
         block: Block = default_registry.create(type_name, block_id)
@@ -301,6 +315,89 @@ class BlockCanvas(QGraphicsView):
             self.viewport().update()  # the welcome text goes away
         self.graphChanged.emit()
         return item
+
+    def free_id(self, type_name: str, wanted: str | None = None) -> str:
+        """An unused id: ``wanted`` if possible, else that or the type with a number."""
+        if wanted is not None and wanted not in self._items:
+            return wanted
+        base = type_name
+        if wanted is not None and wanted.rstrip("0123456789") != type_name:
+            base = re.sub(r"_\d+$", "", wanted) + "_"
+        n = 2 if base.endswith("_") else 1
+        while f"{base}{n}" in self._items:
+            n += 1
+        return f"{base}{n}"
+
+    def free_positions(self, wanted: Mapping[str, QPointF]) -> dict[str, QPointF]:
+        """Move a group of blocks so that it is visible and covers no other block."""
+        area = QRectF()
+        for position in wanted.values():
+            area |= QRectF(position, QSizeF(BLOCK_WIDTH, 100))
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        shift = QPointF(0, 0)
+        if not visible.intersects(area):
+            shift = _snapped(visible.center() - area.center())
+        taken = {(item.pos().x(), item.pos().y()) for item in self._items.values()}
+        while any(((p + shift).x(), (p + shift).y()) in taken for p in wanted.values()):
+            shift += QPointF(GRID, GRID)
+        return {block_id: position + shift for block_id, position in wanted.items()}
+
+    def selected_block_ids(self) -> list[str]:
+        return [block_id for block_id, item in self._items.items() if item.isSelected()]
+
+    def has_selection(self) -> bool:
+        """Whether anything is selected, blocks or wires."""
+        return bool(self._scene.selectedItems())
+
+    def select_blocks(self, block_ids: Iterable[str]) -> None:
+        """Select exactly these blocks."""
+        self._scene.clearSelection()
+        for block_id in block_ids:
+            self.block_item(block_id).setSelected(True)
+
+    # -- undo -------------------------------------------------------------
+
+    def state(self) -> DiagramState:
+        blocks = (
+            BlockState(
+                item.block_id,
+                item.type_name,
+                (item.pos().x(), item.pos().y()),
+                tuple(sorted(item.parameters.items())),
+            )
+            for item in self._items.values()
+        )
+        return DiagramState(tuple(blocks), tuple(self._wires))
+
+    def restore(self, state: DiagramState) -> None:
+        """Bring the diagram back into an earlier state; keep view and selection."""
+
+        def logic(state: DiagramState) -> DiagramState:
+            return state._replace(blocks=tuple(b._replace(position=(0, 0)) for b in state.blocks))
+
+        if logic(state) == logic(self.state()):  # moved only: the engine may go on
+            for block in state.blocks:
+                self._items[block.block_id].setPos(QPointF(*block.position))
+            self.layoutChanged.emit()
+            return
+        selected = set(self.selected_block_ids())
+        self.blockSignals(True)
+        try:
+            self.clear()
+            for block in state.blocks:
+                self.add_block(
+                    block.type_name,
+                    block.block_id,
+                    QPointF(*block.position),
+                    dict(block.parameters),
+                )
+            for wire in state.wires:
+                self.add_wire(*wire)
+            self.select_blocks(selected & self._items.keys())
+        finally:
+            self.blockSignals(False)
+        self.selectionChanged.emit()
+        self.graphChanged.emit()
 
     def add_block_in_view(self, type_name: str) -> None:
         """Add a block near the middle of what is visible, not on top of another."""
@@ -663,6 +760,13 @@ class BlockCanvas(QGraphicsView):
         if on_source and self._wiring_target(hits, self._wiring[0]) is None:
             return  # a click, not a drag: the next click picks the input
         self._finish_wiring(hits)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        self._cancel_wiring()
+        under = self._scene.items(self.mapToScene(event.pos()))
+        if under and not under[0].isSelected():
+            self._select_only(under[0])
+        self.menuRequested.emit(event.globalPos())
 
     def wheelEvent(self, event: Any) -> None:
         """Ctrl+wheel zooms."""

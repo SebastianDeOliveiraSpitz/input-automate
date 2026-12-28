@@ -53,6 +53,11 @@ input-automation gui [project.yaml]
   input takes one wire. Loops are refused.
 - **Move a wire:** click it, then click the pin it should go to instead.
 - **Delete:** select blocks or a wire and press Del.
+- **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z, up to 200 steps.
+- **Copy:** Ctrl+C, Ctrl+X, Ctrl+V and Ctrl+D (duplicate) work on the selected
+  blocks and the wires between them, also between two windows. The clipboard
+  holds a project file as text, so the examples below can be pasted directly.
+  Drag a box to select several blocks; right-click for a menu.
 - **Look around:** scroll, or drag with the middle mouse button. Ctrl + scroll
   zooms, Ctrl+9 shows everything.
 - **Set values:** select a block and use the panel on the right, where you can

@@ -28,17 +28,21 @@ def detect_format(path: str | Path) -> str:
     return _FORMATS[suffix]
 
 
+def dump_project(project: Project, fmt: str = "yaml") -> str:
+    """``project`` as YAML or JSON text."""
+
+    data = project.model_dump(mode="json", exclude_none=True)
+    if fmt == "json":
+        return json.dumps(data, indent=2) + "\n"
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
 def save_project(project: Project, path: str | Path) -> None:
     """Serialize ``project`` to YAML (default) or JSON at ``path``."""
 
     path = Path(path)
-    fmt = detect_format(path)
-    data = project.model_dump(mode="json", exclude_none=True)
+    text = dump_project(project, detect_format(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    if fmt == "json":
-        text = json.dumps(data, indent=2) + "\n"
-    else:
-        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
     # Replace in one step so a crash or full disk cannot truncate the old file.
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(text, encoding="utf-8")
@@ -72,7 +76,7 @@ def _complete_pins(data: dict[str, Any]) -> None:
             pin.setdefault("dtype", template.dtype.value)
 
 
-def _drop_overridden_wires(project: Project, path: Path) -> Project:
+def _drop_overridden_wires(project: Project, source: str) -> Project:
     """Keep one wire per input pin.
 
     Files from version 0.1 may contain several; the last one used to win.
@@ -82,7 +86,7 @@ def _drop_overridden_wires(project: Project, path: Path) -> Project:
         return project
     logger.warning(
         "%s: ignoring %d wire(s) to inputs that are wired more than once",
-        path,
+        source,
         len(project.wires) - len(by_input),
     )
     return project.model_copy(update={"wires": list(by_input.values())})
@@ -96,12 +100,17 @@ def load_project(path: str | Path) -> Project:
 
     path = Path(path)
     fmt = detect_format(path)
-    text = path.read_text(encoding="utf-8")
+    return parse_project(path.read_text(encoding="utf-8"), fmt, source=str(path))
+
+
+def parse_project(text: str, fmt: str = "yaml", *, source: str = "text") -> Project:
+    """Like :func:`load_project` for text; ``source`` is named in errors."""
+
     try:
         data: object = json.loads(text) if fmt == "json" else yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ValueError(f"{path}: invalid YAML: {exc}") from exc
+        raise ValueError(f"{source}: invalid YAML: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"{path}: project file must contain a mapping/object")
+        raise ValueError(f"{source}: project file must contain a mapping/object")
     _complete_pins(data)
-    return _drop_overridden_wires(Project.model_validate(data), path)
+    return _drop_overridden_wires(Project.model_validate(data), source)

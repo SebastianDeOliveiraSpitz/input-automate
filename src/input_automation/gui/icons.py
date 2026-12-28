@@ -29,6 +29,8 @@ _ICONS: dict[str, str] = {
     # -- window -----------------------------------------------------------
     "new": _path("M9 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14H8M9 2l4 4M9 2v4h4v2")
     + _path("M12 10v5M9.5 12.5h5"),
+    "undo": _path("M5.5 3L2.5 6l3 3M2.5 6H10a3.5 3.5 0 0 1 0 7H6"),
+    "redo": _path("M10.5 3l3 3-3 3M13.5 6H6a3.5 3.5 0 0 0 0 7h4"),
     "menu": _path("M3 4h10M3 8h10M3 12h10"),
     "run": _path("M5 3.2v9.6L12.8 8z", filled=True),
     "stop": _path("M4.5 4.5h7v7h-7z", filled=True),

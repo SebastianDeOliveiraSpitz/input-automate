@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from itertools import chain
 from pathlib import Path
 
-from PySide6.QtCore import (
-    QSettings,
-)
+from PySide6.QtCore import QPointF, QSettings
 
-from input_automation.gui.canvas import BlockCanvas
+from input_automation.gui.canvas import COLUMN_WIDTH, BlockCanvas
 from input_automation.project import (
     Block as ProjectBlock,
 )
@@ -23,6 +22,7 @@ from input_automation.project import (
 from input_automation.project import (
     Wire as ProjectWire,
 )
+from input_automation.project.persistence import dump_project, parse_project
 from input_automation.project.runner import check_project
 
 
@@ -79,6 +79,49 @@ def project_to_canvas(project: Project, canvas: BlockCanvas) -> None:
         block.id: block.position for block in project.blocks if block.position is not None
     }
     canvas.from_graph(check_project(project), positions)
+
+
+def copy_blocks(canvas: BlockCanvas, block_ids: Collection[str]) -> str:
+    """The given blocks and the wires between them, as the text of a project file."""
+    project = canvas_to_project(canvas, "blocks")
+    blocks = [block for block in project.blocks if block.id in block_ids]
+    wires = [w for w in project.wires if w.src_block in block_ids and w.dst_block in block_ids]
+    return dump_project(project.model_copy(update={"blocks": blocks, "wires": wires}))
+
+
+def paste_blocks(canvas: BlockCanvas, text: str) -> list[str]:
+    """Add the blocks of a project text to ``canvas`` and select them.
+
+    They keep their arrangement but move aside if they would cover others,
+    and into view if they would be out of sight. Return their ids. Raise an
+    error, and change nothing, if the text is not a usable project.
+    """
+    project = parse_project(text, source="clipboard")
+    graph = check_project(project)
+    if not project.blocks:
+        raise ValueError("clipboard: no blocks")
+    positions = {
+        block.id: QPointF(*(block.position or (index * COLUMN_WIDTH, 0)))
+        for index, block in enumerate(project.blocks)
+    }
+    positions = canvas.free_positions(positions)
+    new_ids: dict[str, str] = {}
+    for block in project.blocks:
+        # Also covers files that set values as pin defaults.
+        values = {
+            name: pin.value
+            for name, pin in graph.block(block.id).inputs.items()
+            if pin.value is not None
+        }
+        new_id = canvas.free_id(block.type, block.id)
+        canvas.add_block(block.type, new_id, positions[block.id], values)
+        new_ids[block.id] = new_id
+    for wire in project.wires:
+        canvas.add_wire(
+            new_ids[wire.src_block], wire.src_pin, new_ids[wire.dst_block], wire.dst_pin
+        )
+    canvas.select_blocks(new_ids.values())
+    return list(new_ids.values())
 
 
 class RecentProjects:

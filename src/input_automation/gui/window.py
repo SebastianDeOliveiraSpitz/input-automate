@@ -11,6 +11,7 @@ from typing import cast
 from PySide6.QtCore import (
     QEvent,
     QObject,
+    QPoint,
     QPointF,
     QRectF,
     QSettings,
@@ -56,9 +57,12 @@ from input_automation.gui.canvas import BlockCanvas
 from input_automation.gui.documents import (
     RecentProjects,
     canvas_to_project,
+    copy_blocks,
+    paste_blocks,
     project_name,
     project_to_canvas,
 )
+from input_automation.gui.history import History
 from input_automation.gui.palette import BlockPalette, PaletteSidebar
 from input_automation.gui.properties import PropertiesPanel
 from input_automation.gui.theme import (
@@ -123,6 +127,8 @@ class CanvasWindow(QMainWindow):
             else "light"
         )
         self._canvas = BlockCanvas()  # after the theme, which colours its icons
+        self._history = History(self._canvas)
+        self._saved_state = self._canvas.state()
         self._recent = RecentProjects(self._settings)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)  # the header bar replaces it
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)  # round corners
@@ -358,6 +364,20 @@ class CanvasWindow(QMainWindow):
             "Keyboard Shortcuts", "Show all shortcuts", self._show_shortcuts, "Ctrl+?"
         )
         self._quit_act = self._action("Quit", "Close the application", self.close, keys.Quit)
+        self._undo_act = self._action("Undo", "Undo", lambda: self._travel(back=True), keys.Undo)
+        self._redo_act = self._action(
+            "Redo", "Redo", lambda: self._travel(back=False), "Ctrl+Shift+Z"
+        )
+        self._redo_act.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
+        self._history.changed.connect(self._show_history)
+        self._cut_act = self._action("Cut", "Cut blocks", self._cut, keys.Cut)
+        self._copy_act = self._action("Copy", "Copy blocks", self._copy, keys.Copy)
+        self._paste_act = self._action("Paste", "Paste blocks", self._paste, keys.Paste)
+        self._duplicate_act = self._action(
+            "Duplicate", "Duplicate blocks", self._duplicate, "Ctrl+D"
+        )
+        self._all_act = self._action("Select All", "Select all blocks", self._select_all, "Ctrl+A")
+        self._canvas.menuRequested.connect(self._show_canvas_menu)
         self._run_action = QAction("Run", self, checkable=True)
         self._run_action.setShortcut(QKeySequence("F5"))
         self._run_action.triggered.connect(self._toggle_run)
@@ -394,6 +414,10 @@ class CanvasWindow(QMainWindow):
         open_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         new_button = flat_button("new", self._new_act.toolTip())
         new_button.clicked.connect(lambda: self._new())
+        self._undo_button = flat_button("undo", self._undo_act.toolTip())
+        self._undo_button.clicked.connect(self._undo_act.trigger)
+        self._redo_button = flat_button("redo", self._redo_act.toolTip())
+        self._redo_button.clicked.connect(self._redo_act.trigger)
         save_button = QToolButton()
         save_button.setProperty("kind", "flat")
         save_button.setDefaultAction(self._save_act)
@@ -406,7 +430,13 @@ class CanvasWindow(QMainWindow):
         menu_button.setMenu(self._main_menu())
         menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._header.set_content(
-            [self._sidebar_button("sidebar-left", self._view_palette_act), open_button, new_button],
+            [
+                self._sidebar_button("sidebar-left", self._view_palette_act),
+                open_button,
+                new_button,
+                self._undo_button,
+                self._redo_button,
+            ],
             [
                 run_button,
                 save_button,
@@ -415,6 +445,7 @@ class CanvasWindow(QMainWindow):
             ],
         )
         self.setMenuWidget(self._header)
+        self._show_history()
 
     @staticmethod
     def _sidebar_button(icon_name: str, action: QAction) -> QToolButton:
@@ -444,6 +475,69 @@ class CanvasWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self._quit_act)
         return menu
+
+    # -- editing ----------------------------------------------------------
+
+    def _travel(self, *, back: bool) -> None:
+        """Undo or redo one step."""
+        if back:
+            self._history.undo()
+        else:
+            self._history.redo()
+        self._dirty = self._canvas.state() != self._saved_state
+        self._update_title()
+
+    def _show_history(self) -> None:
+        self._undo_button.setEnabled(self._history.can_undo())
+        self._redo_button.setEnabled(self._history.can_redo())
+
+    def _document_is_saved(self) -> None:
+        """The diagram is what is in the file, or a new one."""
+        self._saved_state = self._canvas.state()
+        self._dirty = False
+
+    def _copy(self) -> bool:
+        block_ids = self._canvas.selected_block_ids()
+        if not block_ids:
+            self._report("select one or more blocks first")
+            return False
+        QGuiApplication.clipboard().setText(copy_blocks(self._canvas, block_ids))
+        return True
+
+    def _cut(self) -> None:
+        if self._copy():
+            self._canvas.delete_selected()
+
+    def _paste(self) -> None:
+        try:
+            paste_blocks(self._canvas, QGuiApplication.clipboard().text())
+        except ValueError:  # also what the schema and the engine raise
+            self._report("there are no blocks in the clipboard")
+
+    def _duplicate(self) -> None:
+        block_ids = self._canvas.selected_block_ids()
+        if block_ids:
+            paste_blocks(self._canvas, copy_blocks(self._canvas, block_ids))
+        else:
+            self._report("select one or more blocks first")
+
+    def _select_all(self) -> None:
+        self._canvas.select_blocks(self._canvas.block_ids())
+
+    def _show_canvas_menu(self, position: QPoint) -> None:
+        menu = rounded_menu(QMenu(self))
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if self._canvas.selected_block_ids():
+            menu.addActions([self._cut_act, self._copy_act])
+        menu.addActions([self._paste_act])
+        if self._canvas.selected_block_ids():
+            menu.addActions([self._duplicate_act])
+        menu.addSeparator()
+        if self._canvas.has_selection():
+            delete = menu.addAction("Delete")
+            delete.triggered.connect(lambda: self._canvas.delete_selected())
+        menu.addActions([self._all_act])
+        menu.popup(position)
 
     def _search_blocks(self) -> None:
         self._view_palette_act.setChecked(True)
@@ -654,7 +748,8 @@ class CanvasWindow(QMainWindow):
             QMessageBox.critical(self, "Open project", f"failed to load {path}:\n{exc}")
             return
         self._path = path
-        self._dirty = False
+        self._document_is_saved()
+        self._history.reset()
         self._recent.add(path)
         self._update_title()
         self.statusBar().showMessage(
@@ -674,7 +769,7 @@ class CanvasWindow(QMainWindow):
             QMessageBox.critical(self, "Save project", f"failed to save {path}:\n{exc}")
             return False
         self._path = path
-        self._dirty = False
+        self._document_is_saved()
         self._recent.add(path)
         self._update_title()
         self.statusBar().showMessage(f"Saved {path}", 3000)
@@ -705,7 +800,8 @@ class CanvasWindow(QMainWindow):
             self._stop_run()
         self._canvas.clear()
         self._path = None
-        self._dirty = False
+        self._document_is_saved()
+        self._history.reset()
         self._update_title()
         self.statusBar().showMessage("New project", 2000)
 
