@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 import pytest
 
@@ -16,6 +17,7 @@ from input_automation.engine import (
     ScanExecutor,
     WireCycleError,
     WireGraph,
+    default_registry,
 )
 
 
@@ -218,3 +220,54 @@ def test_run_once_logs_each_cycle(caplog) -> None:
     messages = [rec.getMessage() for rec in caplog.records]
     assert any("scan cycle 1:" in m for m in messages)
     assert any("scan cycle 2:" in m for m in messages)
+
+
+def _timer_graph(**pins: float) -> WireGraph:
+    graph = WireGraph()
+    graph.add_block(default_registry.create("NOT", "on"))  # unwired NOT -> true
+    timer = default_registry.create("TON", "ton")
+    for name, value in pins.items():
+        timer.input(name).set(value)
+    graph.add_block(timer)
+    graph.connect("on", "Q", "ton", "IN")
+    return graph
+
+
+def test_executor_drives_timers() -> None:
+    graph = _timer_graph(PT=1.0)
+    executor = ScanExecutor(graph)
+    seen = []
+    for _ in range(4):
+        executor.run_once(dt=0.25)
+        seen.append(_block(graph, "ton").output("Q").value)
+    assert seen == [False, False, False, True]
+
+
+def test_timers_follow_the_real_clock_by_default() -> None:
+    graph = _timer_graph(PT=60.0)
+    executor = ScanExecutor(graph)
+    executor.run_once()
+    time.sleep(0.03)
+    executor.run_once()
+    elapsed = _block(graph, "ton").output("ET").value
+    assert isinstance(elapsed, float) and 0.03 <= elapsed < 5.0
+
+
+def test_fixed_time_step_is_respected() -> None:
+    graph = _timer_graph(PT=60.0, DT=2.0)
+    executor = ScanExecutor(graph)
+    executor.run_once(dt=0.1)
+    executor.run_once(dt=0.1)
+    assert _block(graph, "ton").output("ET").value == 4.0
+
+
+def test_graph_changes_between_cycles_take_effect() -> None:
+    graph = _timer_graph(PT=60.0)
+    executor = ScanExecutor(graph)
+    for _ in range(2):
+        executor.run_once(dt=0.5)
+    graph.add_block(default_registry.create("NOT", "inv"))
+    graph.connect("ton", "Q", "inv", "IN")
+    executor.run_once(dt=0.5)
+    assert _block(graph, "inv").output("Q").value is True
+    assert _block(graph, "ton").output("ET").value == 1.5

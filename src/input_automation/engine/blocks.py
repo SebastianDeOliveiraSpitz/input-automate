@@ -48,13 +48,14 @@ def _pin_float(value: bool | int | float | str | None) -> float | None:
     :meth:`Pin.set`), so this narrows the pin value type for the
     comparison operators.
     """
-    if (
-        value is None
-        or isinstance(value, bool)
-        or not isinstance(value, (int, float))
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
+
+
+def _seconds(block: Block, pin_name: str) -> float:
+    """Return a time input as non-negative seconds; unwired counts as 0."""
+    return max(0.0, _pin_float(block.input(pin_name).value) or 0.0)
 
 
 class ANDBlock(Block):
@@ -189,9 +190,8 @@ class TONBlock(Block):
     Inputs:
         IN -- enable (bool). While true, elapsed time accumulates.
         PT -- preset time in seconds (float, default 1.0).
-        DT -- seconds since the last scan cycle (float, default 0.0). The
-            caller (e.g. a read_inputs provider) injects the cycle time here;
-            unwired, the timer never advances.
+        DT -- seconds since the last scan cycle; the scan executor fills it in
+            unless it is wired or set to a fixed step.
     Outputs:
         Q -- true once ET >= PT while IN is true.
         ET -- elapsed time since IN last went true, in seconds.
@@ -221,16 +221,13 @@ class TONBlock(Block):
         self._elapsed = 0.0
 
     def evaluate(self) -> None:
-        if bool(self.input("IN").value):
-            dt = self.input("DT").value
-            if isinstance(dt, (int, float)) and not isinstance(dt, bool):
-                self._elapsed += dt
-            pt = self.input("PT").value
-            pt = pt if isinstance(pt, (int, float)) and not isinstance(pt, bool) else 0.0
-            self.output("Q").set(self._elapsed >= pt)
+        preset = _seconds(self, "PT")
+        running = bool(self.input("IN").value)
+        if running:
+            self._elapsed = min(preset, self._elapsed + _seconds(self, "DT"))
         else:
             self._elapsed = 0.0
-            self.output("Q").set(False)
+        self.output("Q").set(running and self._elapsed >= preset)
         self.output("ET").set(self._elapsed)
 
 
@@ -289,9 +286,8 @@ class TOFBlock(Block):
         IN -- enable (bool). Q stays true while IN is true.
         PT -- preset time in seconds (float, default 1.0). After IN goes
             false, Q stays true for PT seconds.
-        DT -- seconds since the last scan cycle (float, default 0.0). The
-            caller (e.g. a read_inputs provider) injects the cycle time here;
-            unwired, the timer never advances.
+        DT -- seconds since the last scan cycle; the scan executor fills it in
+            unless it is wired or set to a fixed step.
     Outputs:
         Q -- true while IN is true and for PT seconds after IN goes false.
         ET -- elapsed time since IN last went false, in seconds.
@@ -315,23 +311,22 @@ class TOFBlock(Block):
     def __init__(self, block_id: str) -> None:
         super().__init__(block_id)
         self._elapsed: float = 0.0
+        self._active: bool = False
 
     def reset(self) -> None:
         super().reset()
         self._elapsed = 0.0
+        self._active = False
 
     def evaluate(self) -> None:
-        dt = self.input("DT").value
-        if not isinstance(dt, (int, float)) or isinstance(dt, bool):
-            dt = 0.0
-        pt = self.input("PT").value
-        pt = pt if isinstance(pt, (int, float)) and not isinstance(pt, bool) else 0.0
+        preset = _seconds(self, "PT")
         if bool(self.input("IN").value):
             self._elapsed = 0.0
-            self.output("Q").set(True)
-        else:
-            self._elapsed += dt
-            self.output("Q").set(self._elapsed < pt)
+            self._active = True
+        elif self._active:
+            self._elapsed = min(preset, self._elapsed + _seconds(self, "DT"))
+            self._active = self._elapsed < preset
+        self.output("Q").set(self._active)
         self.output("ET").set(self._elapsed)
 
 
@@ -342,7 +337,7 @@ class TPBlock(Block):
         IN -- trigger (bool). Q turns true on a rising edge of IN and stays
             true for PT seconds, regardless of IN afterwards.
         PT -- preset pulse width in seconds (float, default 1.0).
-        DT -- seconds since the last scan cycle (float, default 0.0).
+        DT -- seconds since the last scan cycle, see :class:`TONBlock`.
     Outputs:
         Q -- true for PT seconds after each IN rising edge.
         ET -- elapsed time since the last rising edge, in seconds.
@@ -376,21 +371,15 @@ class TPBlock(Block):
         self._prev_in = False
 
     def evaluate(self) -> None:
-        dt = self.input("DT").value
-        if not isinstance(dt, (int, float)) or isinstance(dt, bool):
-            dt = 0.0
-        pt = self.input("PT").value
-        pt = pt if isinstance(pt, (int, float)) and not isinstance(pt, bool) else 0.0
+        preset = _seconds(self, "PT")
         in_ = bool(self.input("IN").value)
-        rising = in_ and not self._prev_in
-        self._prev_in = in_
-        if rising:
+        if in_ and not self._prev_in:
             self._elapsed = 0.0
-            self._active = True
-        if self._active:
-            self._elapsed += dt
-            if self._elapsed >= pt:
-                self._active = False
+            self._active = preset > 0.0
+        elif self._active:
+            self._elapsed = min(preset, self._elapsed + _seconds(self, "DT"))
+            self._active = self._elapsed < preset
+        self._prev_in = in_
         self.output("Q").set(self._active)
         self.output("ET").set(self._elapsed)
 
@@ -403,7 +392,7 @@ class ClockBlock(Block):
             phase resets.
         PERIOD -- cycle time in seconds (float, default 1.0). Must be > 0.
         ON -- seconds within each cycle that Q is true (float, default 0.5).
-        DT -- seconds since the last scan cycle (float, default 0.0).
+        DT -- seconds since the last scan cycle, see :class:`TONBlock`.
     Outputs:
         Q -- true during the first ON seconds of every PERIOD cycle.
         ET -- phase within the current cycle, in seconds.
@@ -428,30 +417,22 @@ class ClockBlock(Block):
     def __init__(self, block_id: str) -> None:
         super().__init__(block_id)
         self._phase: float = 0.0
+        self._running: bool = False
 
     def reset(self) -> None:
         super().reset()
         self._phase = 0.0
+        self._running = False
 
     def evaluate(self) -> None:
-        dt = self.input("DT").value
-        if not isinstance(dt, (int, float)) or isinstance(dt, bool):
-            dt = 0.0
-        period = self.input("PERIOD").value
-        period = (
-            period
-            if isinstance(period, (int, float)) and not isinstance(period, bool)
-            else 0.0
-        )
-        on = self.input("ON").value
-        on = on if isinstance(on, (int, float)) and not isinstance(on, bool) else 0.0
-        if bool(self.input("IN").value) and period > 0.0 and dt > 0.0:
-            self._phase += dt
-            self._phase %= period
-            self.output("Q").set(self._phase < on)
+        period = _seconds(self, "PERIOD")
+        enabled = bool(self.input("IN").value) and period > 0.0
+        if enabled and self._running:
+            self._phase = (self._phase + _seconds(self, "DT")) % period
         else:
-            self._phase = 0.0
-            self.output("Q").set(False)
+            self._phase = 0.0  # every start begins with a full ON phase
+        self._running = enabled
+        self.output("Q").set(enabled and self._phase < _seconds(self, "ON"))
         self.output("ET").set(self._phase)
 
 

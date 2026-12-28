@@ -28,6 +28,7 @@ from input_automation.engine.scan import (
 from input_automation.engine.wires import (
     DuplicateBlockError,
     DuplicateWireError,
+    InputAlreadyDrivenError,
     UnknownBlockError,
     UnknownPinError,
     UnknownWireError,
@@ -59,6 +60,7 @@ __all__ = [
     "UnknownBlockError",
     "UnknownPinError",
     "DuplicateWireError",
+    "InputAlreadyDrivenError",
     "UnknownWireError",
     "WireCycleError",
     "WireTypeError",

@@ -6,6 +6,7 @@ from input_automation.engine import (
     Block,
     DuplicateBlockError,
     DuplicateWireError,
+    InputAlreadyDrivenError,
     Pin,
     PinDirection,
     PinDType,
@@ -17,6 +18,7 @@ from input_automation.engine import (
     WireGraph,
     WireGraphError,
     WireTypeError,
+    default_registry,
 )
 
 
@@ -164,7 +166,7 @@ def test_self_loop_is_a_cycle() -> None:
 def test_topological_order_predecessors_first() -> None:
     graph = _wire_graph()
     graph.connect("a1", "Q", "a2", "IN1")
-    graph.connect("a3", "Q", "a2", "IN1")
+    graph.connect("a3", "Q", "a2", "IN2")
     order = graph.topological_order()
     assert order.index("a1") < order.index("a2")
     assert order.index("a3") < order.index("a2")
@@ -187,3 +189,30 @@ def test_disconnected_blocks_still_ordered() -> None:
     graph.add_block(_And("z"))
     graph.add_block(_And("a"))
     assert graph.topological_order() == ["a", "z"]
+
+
+def test_input_accepts_only_one_wire() -> None:
+    graph = _wire_graph()
+    graph.connect("a1", "Q", "a2", "IN1")
+    with pytest.raises(InputAlreadyDrivenError, match="already driven by 'a1'"):
+        graph.connect("a3", "Q", "a2", "IN1")
+    graph.disconnect("a1", "Q", "a2", "IN1")
+    graph.connect("a3", "Q", "a2", "IN1")
+
+
+def test_disconnect_keeps_order_while_another_wire_remains() -> None:
+    graph = _wire_graph()
+    graph.connect("a3", "Q", "a1", "IN1")
+    graph.connect("a3", "Q", "a1", "IN2")
+    graph.disconnect("a3", "Q", "a1", "IN2")
+    order = graph.topological_order()
+    assert order.index("a3") < order.index("a1")
+
+
+def test_int_may_drive_float_but_not_the_other_way() -> None:
+    graph = WireGraph()
+    for type_name in ("CTU", "GT", "PASS"):
+        graph.add_block(default_registry.create(type_name, type_name))
+    graph.connect("CTU", "CV", "GT", "IN1")
+    with pytest.raises(WireTypeError):
+        graph.connect("PASS", "Q", "CTU", "PV")

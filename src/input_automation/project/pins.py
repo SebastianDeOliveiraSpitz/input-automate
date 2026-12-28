@@ -24,6 +24,15 @@ class PinDType(StrEnum):
     STRING = "string"
 
 
+def can_connect(src: PinDType, dst: PinDType) -> bool:
+    """Whether an output of type ``src`` may drive an input of type ``dst``.
+
+    Types must match, except that an INT may drive a FLOAT: it loses nothing,
+    and counters and axis values need to reach the comparators.
+    """
+    return src is dst or (src is PinDType.INT and dst is PinDType.FLOAT)
+
+
 class Pin(BaseModel):
     """A typed pin: name, direction, data type, and an optional default value."""
 

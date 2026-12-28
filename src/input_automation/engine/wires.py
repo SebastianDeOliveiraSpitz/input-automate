@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from input_automation.engine.block import Block
 from input_automation.engine.pins import Pin
+from input_automation.project.pins import can_connect
 
 
 class WireGraphError(ValueError):
@@ -36,6 +37,10 @@ class UnknownPinError(WireGraphError):
 
 class DuplicateWireError(WireGraphError):
     """Raised when adding a wire that already exists."""
+
+
+class InputAlreadyDrivenError(DuplicateWireError):
+    """Raised when a second wire is connected to the same input pin."""
 
 
 class UnknownWireError(WireGraphError):
@@ -73,6 +78,12 @@ class WireGraph:
         self._wires: set[Wire] = set()
         self._successors: dict[str, set[str]] = {}
         self._predecessors: dict[str, set[str]] = {}
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        """Changes whenever blocks or wires do, so derived data can be cached."""
+        return self._revision
 
     # -- blocks ---------------------------------------------------------
 
@@ -81,13 +92,14 @@ class WireGraph:
         if block.id in self._blocks:
             raise DuplicateBlockError(f"block {block.id!r} already in graph")
         self._blocks[block.id] = block
+        self._revision += 1
         self._successors.setdefault(block.id, set())
         self._predecessors.setdefault(block.id, set())
 
     def remove_block(self, block_id: str) -> None:
         """Remove ``block_id`` and every wire touching it.
 
-        Ra :class:`UnknownBlockError` if the block is not in the graph.
+        Raise :class:`UnknownBlockError` if the block is not in the graph.
         """
         if block_id not in self._blocks:
             raise UnknownBlockError(f"unknown block {block_id!r}")
@@ -97,6 +109,7 @@ class WireGraph:
                 self._successors[wire.src_block].discard(wire.dst_block)
                 self._predecessors[wire.dst_block].discard(wire.src_block)
         del self._blocks[block_id]
+        self._revision += 1
         del self._successors[block_id]
         del self._predecessors[block_id]
 
@@ -127,8 +140,8 @@ class WireGraph:
         """Connect ``src_block.src_pin`` to ``dst_block.dst_pin``.
 
         Validate that both blocks exist, the source pin is an output, the
-        destination pin is an input, and both pins share a dtype. Raise
-        :class:`DuplicateWireError` if the wire already exists.
+        destination pin is an input that nothing drives yet, and the dtypes
+        are compatible. Raise :class:`DuplicateWireError` if the wire exists.
         """
         wire = Wire(src_block, src_pin, dst_block, dst_pin)
         if wire in self._wires:
@@ -138,13 +151,20 @@ class WireGraph:
         src_pin_obj, dst_pin_obj = self._validate_endpoints(
             src_block, src_pin, dst_block, dst_pin
         )
-        if src_pin_obj.dtype is not dst_pin_obj.dtype:
+        if not can_connect(src_pin_obj.dtype, dst_pin_obj.dtype):
             raise WireTypeError(
                 f"wire: pin type mismatch {src_block!r}.{src_pin!r} "
                 f"({src_pin_obj.dtype.value}) -> {dst_block!r}.{dst_pin!r} "
                 f"({dst_pin_obj.dtype.value})"
             )
+        driver = self.driver(dst_block, dst_pin)
+        if driver is not None:
+            raise InputAlreadyDrivenError(
+                f"input {dst_block!r}.{dst_pin!r} is already driven by "
+                f"{driver.src_block!r}.{driver.src_pin!r}"
+            )
         self._wires.add(wire)
+        self._revision += 1
         self._successors[src_block].add(dst_block)
         self._predecessors[dst_block].add(src_block)
 
@@ -159,8 +179,17 @@ class WireGraph:
                 f"no wire {src_block!r}.{src_pin!r} -> {dst_block!r}.{dst_pin!r}"
             )
         self._wires.discard(wire)
-        self._successors[src_block].discard(dst_block)
-        self._predecessors[dst_block].discard(src_block)
+        self._revision += 1
+        if not any(w.src_block == src_block and w.dst_block == dst_block for w in self._wires):
+            self._successors[src_block].discard(dst_block)
+            self._predecessors[dst_block].discard(src_block)
+
+    def driver(self, dst_block: str, dst_pin: str) -> Wire | None:
+        """Return the wire driving ``dst_block.dst_pin``, or ``None`` if unwired."""
+        for wire in self._wires:
+            if wire.dst_block == dst_block and wire.dst_pin == dst_pin:
+                return wire
+        return None
 
     def wires(self) -> list[Wire]:
         """Return all wires, sorted by (src_block, src_pin, dst_block, dst_pin)."""

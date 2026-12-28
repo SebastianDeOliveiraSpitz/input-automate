@@ -206,23 +206,48 @@ def test_tp_pulse_width_on_rising_edge() -> None:
     block.input("IN").set(False)
     block.evaluate()
     assert block.output("Q").value is False
-    block.input("IN").set(True)  # rising edge starts the pulse
+    block.input("IN").set(True)  # rising edge starts the pulse at ET = 0
     block.evaluate()
-    assert block.output("Q").value is True
-    assert block.output("ET").value == 0.25
+    assert (block.output("Q").value, block.output("ET").value) == (True, 0.0)
     block.input("IN").set(False)  # IN low, pulse continues
-    block.evaluate()  # ET = 0.5
-    block.evaluate()  # ET = 0.75
-    assert block.output("Q").value is True
-    assert block.output("ET").value == 0.75
+    for _ in range(3):
+        block.evaluate()
+    assert (block.output("Q").value, block.output("ET").value) == (True, 0.75)
     block.evaluate()  # ET = 1.0 >= PT -> pulse done
-    assert block.output("Q").value is False
-    assert block.output("ET").value == 1.0
-    # a second rising edge restarts the pulse
+    assert (block.output("Q").value, block.output("ET").value) == (False, 1.0)
+    # a second rising edge starts a new pulse
     block.input("IN").set(True)
     block.evaluate()
-    assert block.output("Q").value is True
-    assert block.output("ET").value == 0.25
+    assert (block.output("Q").value, block.output("ET").value) == (True, 0.0)
+
+
+def test_tp_pulse_shorter_than_a_cycle_is_visible_once() -> None:
+    block = default_registry.create("TP", "tp1")
+    block.input("PT").set(0.01)
+    block.input("DT").set(0.05)
+    block.input("IN").set(True)
+    seen = []
+    for _ in range(3):
+        block.evaluate()
+        seen.append(block.output("Q").value)
+    assert seen == [True, False, False]
+
+
+def test_tof_is_off_until_first_triggered() -> None:
+    block = default_registry.create("TOF", "tof1")
+    block.input("DT").set(0.25)
+    block.evaluate()
+    assert block.output("Q").value is False
+
+
+def test_ton_elapsed_time_stops_at_preset() -> None:
+    block = default_registry.create("TON", "t")
+    block.input("PT").set(1.0)
+    block.input("DT").set(0.75)
+    block.input("IN").set(True)
+    for _ in range(3):
+        block.evaluate()
+    assert (block.output("Q").value, block.output("ET").value) == (True, 1.0)
 
 
 def test_clk_fires_true_each_cycle() -> None:
@@ -234,10 +259,8 @@ def test_clk_fires_true_each_cycle() -> None:
     for _ in range(12):
         block.evaluate()
         values.append(block.output("Q").value)
-    # phase: 0.25, 0.5, 0.75, 0.0, ... -> Q true while phase < 0.5
-    assert values == [True, False, False, True] * 3
-    # tick 12 lands exactly on the period boundary -> phase wraps to 0.0
-    assert block.output("ET").value == 0.0
+    # phase: 0.0, 0.25, 0.5, 0.75, 0.0, ... -> Q true while phase < 0.5
+    assert values == [True, True, False, False] * 3
     # IN false disables the clock and resets the phase
     block.input("IN").set(False)
     block.evaluate()

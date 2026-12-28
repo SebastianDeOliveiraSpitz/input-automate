@@ -7,7 +7,7 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from input_automation.project.blocks import Block
-from input_automation.project.pins import PinDirection
+from input_automation.project.pins import PinDirection, can_connect
 from input_automation.project.wires import Wire
 
 
@@ -65,7 +65,7 @@ class Project(BaseModel):
                     f"wire: destination pin {wire.dst_block!r}.{wire.dst_pin!r} "
                     f"is an output, not an input"
                 )
-            if src_pin.dtype is not dst_pin.dtype:
+            if not can_connect(src_pin.dtype, dst_pin.dtype):
                 raise ValueError(
                     f"wire: pin type mismatch {wire.src_block!r}.{wire.src_pin!r} "
                     f"({src_pin.dtype.value}) -> {wire.dst_block!r}.{wire.dst_pin!r} "
