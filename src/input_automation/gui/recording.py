@@ -51,6 +51,10 @@ class InputRecorder(QObject):
             self._listener.start()
         except OSError as exc:  # pragma: no cover - device layer already logged
             self.failed.emit(f"cannot start input capture: {exc}")
+            return
+        if getattr(self._listener, "device_count", 1) == 0:
+            self.stop()
+            self.failed.emit("no readable input device (is your user in the 'input' group?)")
 
     def stop(self) -> None:
         """Stop watching and close any open device fds."""
@@ -61,4 +65,4 @@ class InputRecorder(QObject):
     def _on_event(self, event: InputEvent) -> None:
         if event.etype == "key" and event.action == "press":
             self.stop()
-            self.recorded.emit(event.code_name)
+            self.recorded.emit(str(event.code_name))

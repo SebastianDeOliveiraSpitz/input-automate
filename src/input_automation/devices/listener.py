@@ -164,6 +164,11 @@ class DeviceListener:
         self._failed: set[Path] = set()
         self._wake_r = self._wake_w = -1
 
+    @property
+    def device_count(self) -> int:
+        """Number of devices currently being watched."""
+        return len(self._devices)
+
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:

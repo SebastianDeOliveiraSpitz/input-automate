@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
 from input_automation.engine.wires import WireGraph
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["IOBundle"]
 
@@ -49,4 +52,7 @@ class IOBundle:
     def close(self) -> None:
         """Release all devices, outputs (held keys) first."""
         for provider in (*self._outputs, *self._inputs):
-            provider.close()
+            try:
+                provider.close()
+            except Exception:  # the others still have to be released
+                logger.exception("closing %s failed", type(provider).__name__)

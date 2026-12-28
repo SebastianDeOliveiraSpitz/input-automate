@@ -12,6 +12,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QFont,
     QPainter,
+    QPainterPath,
+    QPainterPathStroker,
     QPalette,
     QPen,
 )
@@ -44,6 +46,8 @@ BLOCK_WIDTH = 160
 TITLE_HEIGHT = 26
 PIN_ROW = 22
 PORT = 10
+PORT_MARGIN = 6  # how far next to a port a click still counts
+WIRE_HIT_WIDTH = 12
 PAD = 6
 
 
@@ -84,6 +88,13 @@ class BlockItem(QGraphicsRectItem):
         )
         self._relayout()
         self.setToolTip(self._block_tooltip())
+
+    def source_of(self, input_name: str) -> str | None:
+        """``block.pin`` that drives the input pin, or ``None`` if it is not wired."""
+        for src_block, src_pin, dst_block, dst_pin in self._canvas.wires() if self._canvas else ():
+            if (dst_block, dst_pin) == (self.block_id, input_name):
+                return f"{src_block}.{src_pin}"
+        return None
 
     # -- geometry ---------------------------------------------------------
 
@@ -131,6 +142,19 @@ class BlockItem(QGraphicsRectItem):
         x = 0.0 if direction is PinDirection.INPUT else BLOCK_WIDTH - PORT
         return QRectF(x, y, PORT, PORT)
 
+    def port_at(self, position: QPointF) -> tuple[str, PinDirection] | None:
+        """The port at or right next to ``position`` (item coordinates)."""
+        margin = PORT_MARGIN
+        for direction, pins in (
+            (PinDirection.INPUT, self.input_pins),
+            (PinDirection.OUTPUT, self.output_pins),
+        ):
+            for pin in pins:
+                area = self.port_rect(pin.name, direction)
+                if area.adjusted(-margin, -margin, margin, margin).contains(position):
+                    return pin.name, direction
+        return None
+
     def port_scene_pos(self, pin_name: str, direction: PinDirection) -> QPointF:
         center = self.port_rect(pin_name, direction).center()
         return self.scenePos() + center
@@ -139,6 +163,8 @@ class BlockItem(QGraphicsRectItem):
         self, values: dict[tuple[PinDirection, str], bool | int | float | str | None]
     ) -> None:
         """Store live pin values (from the scan engine) and repaint."""
+        if values == self._pin_values:
+            return
         self._pin_values = dict(values)
         self.setToolTip(self._block_tooltip())
         self.update()
@@ -261,10 +287,28 @@ class WireItem(QGraphicsLineItem):
         self.dst_block = dst_block
         self.dst_pin = dst_pin
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setZValue(-1)  # behind the blocks
         self.setToolTip(f"{src_block}.{src_pin} → {dst_block}.{dst_pin}")
-        self._refresh_pen()
+        self.refresh_pen()
 
-    def _refresh_pen(self) -> None:
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.src_block, self.src_pin, self.dst_block, self.dst_pin)
+
+    def shape(self) -> QPainterPath:
+        """A wider area than the thin line, so that wires can be hit."""
+        path = QPainterPath(self.line().p1())
+        path.lineTo(self.line().p2())
+        stroker = QPainterPathStroker()
+        stroker.setWidth(WIRE_HIT_WIDTH)
+        return stroker.createStroke(path)
+
+    def boundingRect(self) -> QRectF:
+        half = WIRE_HIT_WIDTH / 2
+        line = QRectF(self.line().p1(), self.line().p2()).normalized()
+        return line.adjusted(-half, -half, half, half)
+
+    def refresh_pen(self) -> None:
         selected = self.isSelected()
         palette = app_palette()
         color = (
@@ -279,5 +323,5 @@ class WireItem(QGraphicsLineItem):
         self, change: QGraphicsItem.GraphicsItemChange, value: Any
     ) -> Any:
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
-            self._refresh_pen()
+            self.refresh_pen()
         return super().itemChange(change, value)

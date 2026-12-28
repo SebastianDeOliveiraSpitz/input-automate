@@ -58,9 +58,8 @@ class BlockPalette(QListWidget):
         self.setDragEnabled(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setSortingEnabled(False)  # we order by category, then by name
-        self.setStyleSheet(
-            "QListWidget::item { padding-left: 12px; border: none; }"
-        )
+        # No style sheet for the items: it would keep Qt from painting their
+        # background, leaving the light header text on a light list.
         self._populate()
 
     # -- population -------------------------------------------------------

@@ -5,23 +5,24 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from pathlib import Path
 
-from PySide6.QtCore import (
-    Qt,
-    Signal,
-)
+import numpy as np
+from PySide6.QtCore import QLocale, Qt, Signal
+from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QCompleter,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -29,33 +30,43 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from input_automation.devices.discovery import list_devices
+from input_automation.devices.discovery import DeviceInfo, list_devices
+from input_automation.engine.block import Block
 from input_automation.engine.registry import default_registry
 from input_automation.gui.descriptions import PIN_DESCRIPTIONS
 from input_automation.gui.items import BlockItem
 from input_automation.gui.recording import InputRecorder
-from input_automation.gui.region_picker import PixelPickerDialog, RegionPickerDialog
+from input_automation.gui.region_picker import (
+    PixelPickerDialog,
+    RegionPickerDialog,
+    grab_behind,
+)
 from input_automation.io.evdev import code_names
+from input_automation.io.uinput import DEFAULT_DEVICE
 from input_automation.project.pins import PinDType
 
 # Suggested virtual uinput device names for OUTPUT blocks. Virtual output
 # devices are created lazily by name (there is nothing to discover under
 # /dev/input), so the config panel offers these presets plus free text.
-OUTPUT_DEVICE_PRESETS = ("virtual-keyboard", "virtual-mouse")
+OUTPUT_DEVICE_PRESETS = (DEFAULT_DEVICE, "virtual-mouse")
 
+ANY_DEVICE_LABEL = "Any device"
 
-# Capture block configuration shown in the properties panel (issue #18).
-CAPTURE_MODES = ("color", "threshold", "template", "bar")
-CAPTURE_UNITS = ("pixels", "percent")
-REGION_COMPARE_MODES = ("diff", "shape", "template")
+# Choices per block type for string pins that only accept certain values.
+CHOICES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("CAPTURE", "MODE"): ("color", "threshold", "template", "bar"),
+    ("CAPTURE", "UNIT"): ("pixels", "percent"),
+    ("REGION_COMPARE", "MODE"): ("diff", "shape", "template"),
+}
+
+_Value = bool | int | float | str
 
 
 class PropertiesPanel(QWidget):
     """Editable parameters for the single block currently selected on the canvas.
 
-    Shows one editor per input pin that carries a default value (e.g. a TON
-    block's ``PT`` or a CTU block's ``PV``). Editing a value updates the
-    selected block item's :attr:`~BlockItem.parameters` and emits
+    Shows an editor per input pin that can hold a constant. Editing a value
+    updates the selected block item's :attr:`~BlockItem.parameters` and emits
     :attr:`parametersChanged` so the canvas can be re-validated / re-exported.
     """
 
@@ -63,14 +74,12 @@ class PropertiesPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._block: BlockItem | None = None
-        self._editors: dict[str, tuple[QWidget, PinDType]] = {}
-        self._device_combo: QComboBox | None = None
-        self._record_button: QPushButton | None = None
-        self._record_status: QLabel | None = None
         self._recorder = InputRecorder(parent=self)
         self._record_slot: Callable[[str], None] | None = None
         self._fail_slot: Callable[[str], None] | None = None
+        self._forget_rows()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -85,6 +94,7 @@ class PropertiesPanel(QWidget):
         container_layout.setContentsMargins(6, 6, 6, 6)
         container_layout.addWidget(self._title)
         container_layout.addLayout(self._form)
+        container_layout.addStretch(1)
 
         self._scroll = QScrollArea()
         self._scroll.setWidget(container)
@@ -97,6 +107,341 @@ class PropertiesPanel(QWidget):
         self._disconnect_recorder()
         self._block = block
         self._rebuild()
+
+    def stop_recording(self) -> None:
+        """Close the input devices if a recording is still waiting."""
+        self._recorder.stop()
+
+    # -- building the form ------------------------------------------------
+
+    def _forget_rows(self) -> None:
+        """Drop all references to the widgets of the previously shown block."""
+        self._editors: dict[str, tuple[QWidget, PinDType]] = {}
+        self._devices: list[DeviceInfo] = []
+        self._device_combo: QComboBox | None = None
+        self._record_button: QPushButton | None = None
+        self._record_status: QLabel | None = None
+        self._mode_combo: QComboBox | None = None
+        self._unit_combo: QComboBox | None = None
+        self._region_edit: QLineEdit | None = None
+        self._template_row: QWidget | None = None
+        self._template_edit: QLineEdit | None = None
+        self._reference_row: QWidget | None = None
+        self._reference_edit: QLineEdit | None = None
+
+    def _rebuild(self) -> None:
+        while self._form.rowCount():
+            self._form.removeRow(0)
+        self._forget_rows()
+        block = self._block
+        if block is None:
+            self._title.setText("No block selected")
+            return
+        self._title.setText(f"{block.type_name}  ·  {block.block_id}")
+        template = default_registry.create(block.type_name, block.block_id)
+        if block.type_name == "CAPTURE":
+            self._mode_combo = self._add_choice_row(template, "MODE")
+            self._add_region_row()
+            self._unit_combo = self._add_choice_row(template, "UNIT")
+            self._template_row, self._template_edit = self._add_file_row("TEMPLATE")
+            self._add_editor_rows(template, "COLOR", "TOLERANCE", "LIMIT")
+            self._show_only_in_template_mode(self._template_row, self._template_edit)
+        elif block.type_name == "REGION_COMPARE":
+            self._mode_combo = self._add_choice_row(template, "MODE")
+            self._add_region_row()
+            self._reference_row, self._reference_edit = self._add_file_row("REFERENCE")
+            self._add_editor_rows(template, "TOLERANCE")
+            self._show_only_in_template_mode(self._reference_row, self._reference_edit)
+        elif block.type_name == "PIXEL_COLOR":
+            self._add_editor_rows(template, *template.inputs)
+            button = QPushButton("Pick pixel…")
+            button.setToolTip("Click a pixel on the screen to fill in X, Y and COLOR")
+            button.clicked.connect(self._pick_pixel)
+            self._form.addRow(button)
+        elif block.type_name in ("INPUT", "OUTPUT"):
+            self._build_device_row(is_output=block.type_name == "OUTPUT")
+            self._build_record_row(is_output=block.type_name == "OUTPUT")
+            self._add_editor_rows(template, *(name for name in template.inputs if name != "DEVICE"))
+            self._attach_code_completer()
+        else:
+            self._add_editor_rows(template, *template.inputs)
+
+    def _parameter(self, name: str, default: object = "") -> object:
+        assert self._block is not None
+        return self._block.parameters.get(name, default)
+
+    def _add_editor_rows(self, template: Block, *names: str) -> None:
+        """Standard editors for the input pins ``names`` that can hold a constant."""
+        for name in names:
+            pin = template.input(name)
+            if pin.value is None and pin.dtype is PinDType.BOOL:
+                continue  # a signal to be wired, not a setting
+            if pin.value is None:
+                editor: QWidget = self._optional_editor(name, pin.dtype)
+            else:
+                editor = self._editor(name, pin.dtype, self._parameter(name, pin.value))
+            self._disable_if_wired(name, editor)
+            self._form.addRow(QLabel(name), editor)
+            self._editors[name] = (editor, pin.dtype)
+
+    def _add_choice_row(self, template: Block, name: str) -> QComboBox:
+        combo = QComboBox()
+        combo.addItems(CHOICES[template.type_name, name])
+        combo.setCurrentText(str(self._parameter(name) or template.input(name).value))
+        combo.setToolTip(PIN_DESCRIPTIONS[name])
+        combo.currentTextChanged.connect(partial(self._set_value, name))
+        self._form.addRow(QLabel(name), combo)
+        return combo
+
+    def _add_text_row(self, name: str, button: QPushButton) -> tuple[QWidget, QLineEdit]:
+        """A text field with a button that helps to fill it."""
+        edit = QLineEdit(str(self._parameter(name)))
+        edit.setToolTip(PIN_DESCRIPTIONS[name])
+        edit.textChanged.connect(partial(self._set_value, name))
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(edit, 1)
+        layout.addWidget(button)
+        self._form.addRow(QLabel(name), row)
+        return row, edit
+
+    def _add_region_row(self) -> None:
+        button = QPushButton("Select region…")
+        button.setToolTip("Drag a rectangle on the screen to define the region")
+        button.clicked.connect(self._pick_region)
+        _row, self._region_edit = self._add_text_row("REGION", button)
+
+    def _add_file_row(self, name: str) -> tuple[QWidget, QLineEdit]:
+        button = QPushButton("Browse…")
+        button.setToolTip("Choose an image file")
+        row, edit = self._add_text_row(name, button)
+
+        def browse() -> None:
+            path, _filter = QFileDialog.getOpenFileName(
+                self, "Choose image", str(Path(edit.text()).parent), "Images (*.png *.jpg *.jpeg)"
+            )
+            if path:
+                edit.setText(path)
+
+        button.clicked.connect(browse)
+        return row, edit
+
+    def _show_only_in_template_mode(self, row: QWidget, edit: QLineEdit) -> None:
+        assert self._mode_combo is not None
+
+        def update(mode: str) -> None:
+            self._form.setRowVisible(row, mode == "template")
+            edit.setVisible(mode == "template")
+
+        self._mode_combo.currentTextChanged.connect(update)
+        update(self._mode_combo.currentText())
+
+    # -- editors ----------------------------------------------------------
+
+    def _editor(self, name: str, dtype: PinDType, value: object) -> QWidget:
+        if dtype is PinDType.BOOL:
+            checkbox = QCheckBox()
+            checkbox.setChecked(bool(value))
+            checkbox.setToolTip(f"Set the boolean value of input pin {name}")
+            checkbox.toggled.connect(partial(self._set_value, name))
+            return checkbox
+        description = PIN_DESCRIPTIONS.get(name, f"Input pin {name}.")
+        number = value if isinstance(value, (int, float)) else 0
+        if dtype is PinDType.INT:
+            spinbox = QSpinBox()
+            spinbox.setRange(-2_147_483_648, 2_147_483_647)
+            spinbox.setValue(int(number))
+            spinbox.setToolTip(f"{name} (int) — {description}")
+            spinbox.valueChanged.connect(partial(self._set_value, name))
+            return spinbox
+        if dtype is PinDType.FLOAT:
+            float_spin = QDoubleSpinBox()
+            float_spin.setDecimals(3)
+            float_spin.setSingleStep(0.1)
+            float_spin.setRange(-1e9, 1e9)
+            float_spin.setValue(float(number))
+            float_spin.setToolTip(f"{name} (float) — {description}")
+            float_spin.valueChanged.connect(partial(self._set_value, name))
+            return float_spin
+        line_edit = QLineEdit(str(value if value is not None else ""))
+        line_edit.setToolTip(f"{name} (string) — {description}")
+        line_edit.textChanged.connect(partial(self._set_value, name))
+        return line_edit
+
+    def _optional_editor(self, name: str, dtype: PinDType) -> QLineEdit:
+        """Editor for a pin that is normally wired but may hold a constant.
+
+        Empty means "no constant", which a spin box could not express.
+        """
+        current = self._parameter(name, None)
+        edit = QLineEdit("" if current is None else str(current))
+        edit.setPlaceholderText("not set")
+        edit.setToolTip(f"{name} ({dtype.value}) — constant used while the pin is not wired")
+        if dtype is not PinDType.STRING:
+            validator = QDoubleValidator(edit)
+            validator.setLocale(QLocale.c())
+            validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+            if dtype is PinDType.INT:
+                validator.setDecimals(0)
+            edit.setValidator(validator)
+
+        def changed(text: str) -> None:
+            if self._block is None:
+                return
+            if not text:
+                self._block.parameters.pop(name, None)
+                self.parametersChanged.emit()
+                return
+            with contextlib.suppress(ValueError):  # incomplete, such as "-"
+                if dtype is PinDType.STRING:
+                    self._set_value(name, text)
+                else:
+                    self._set_value(name, int(text) if dtype is PinDType.INT else float(text))
+
+        edit.textChanged.connect(changed)
+        return edit
+
+    def _disable_if_wired(self, name: str, editor: QWidget) -> None:
+        block = self._block
+        source = block.source_of(name) if block is not None else None
+        if source is not None:
+            editor.setEnabled(False)
+            editor.setToolTip(f"{name} gets its value from {source}")
+
+    def _set_value(self, name: str, value: _Value) -> None:
+        if self._block is None:
+            return
+        self._block.parameters[name] = value
+        self.parametersChanged.emit()
+
+    def _show_value(self, name: str, value: int | str) -> None:
+        """Put ``value`` into the editor of pin ``name``, which also stores it."""
+        editor = self._editors[name][0]
+        if isinstance(editor, QSpinBox):
+            editor.setValue(int(value))
+        elif isinstance(editor, QLineEdit):
+            editor.setText(str(value))
+
+    def _attach_code_completer(self) -> None:
+        """Suggest evdev code names (``KEY_A``, ``BTN_LEFT``, …) while typing."""
+        editor = self._editors["CODE"][0]
+        assert isinstance(editor, QLineEdit)
+        completer = QCompleter(code_names(), editor)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        editor.setCompleter(completer)
+
+    # -- picking from the screen ------------------------------------------
+
+    def _grab_screen(self) -> np.ndarray | None:
+        try:
+            return grab_behind(self.window())
+        except Exception as exc:  # noqa: BLE001 - no backend works on this desktop
+            QMessageBox.warning(self, "Screen capture", str(exc))
+            return None
+
+    def _pick_pixel(self) -> None:
+        """Let the user click a pixel and write X/Y/COLOR to the block."""
+        frame = self._grab_screen()
+        if frame is None:
+            return
+        dialog = PixelPickerDialog(frame, self)
+        picked = dialog.pixel() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        if picked is None:
+            return
+        x, y, b, g, r = picked
+        self._show_value("X", x)
+        self._show_value("Y", y)
+        self._show_value("COLOR", f"{b},{g},{r}")
+
+    def _pick_region(self) -> None:
+        """Let the user drag a rectangle and write it to REGION."""
+        frame = self._grab_screen()
+        if frame is None or self._region_edit is None:
+            return
+        dialog = RegionPickerDialog(frame, self)
+        rect = dialog.region() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        if rect is None:
+            return
+        self._region_edit.setText(f"{rect.x()},{rect.y()},{rect.width()},{rect.height()}")
+        if self._unit_combo is not None:
+            self._unit_combo.setCurrentText("pixels")  # what the picker returns
+
+    # -- device selection -------------------------------------------------
+
+    def _build_device_row(self, *, is_output: bool) -> None:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(combo, 1)
+        if is_output:
+            combo.setToolTip("Name of the virtual device; it exists while the project runs.")
+            for name in OUTPUT_DEVICE_PRESETS:
+                combo.addItem(name, name)
+        else:
+            combo.setToolTip("Input device to read: a name, or a path like /dev/input/event0.")
+            self._populate_devices(combo)
+            refresh = QPushButton("Refresh")
+            refresh.setToolTip("Look for newly connected devices")
+            refresh.clicked.connect(lambda: self._refresh_devices(combo))
+            layout.addWidget(refresh)
+        self._show_device(combo, str(self._parameter("DEVICE")))
+        combo.editTextChanged.connect(lambda _text: self._device_edited(combo))
+        self._device_combo = combo
+        self._form.addRow(QLabel("Device"), row)
+
+    def _device_edited(self, combo: QComboBox) -> None:
+        text = combo.currentText()
+        index = combo.findText(text, Qt.MatchFlag.MatchExactly)
+        self._set_value("DEVICE", str(combo.itemData(index)) if index >= 0 else text.strip())
+
+    @staticmethod
+    def _show_device(combo: QComboBox, device: str) -> None:
+        """Show ``device`` exactly as stored; empty is the first entry, the default."""
+        index = combo.findData(device) if device else 0
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        else:
+            combo.setCurrentIndex(-1)
+            combo.setEditText(device)
+
+    def _refresh_devices(self, combo: QComboBox) -> None:
+        device = str(self._parameter("DEVICE"))
+        combo.blockSignals(True)
+        self._populate_devices(combo)
+        self._show_device(combo, device)
+        combo.blockSignals(False)
+
+    def _populate_devices(self, combo: QComboBox) -> None:
+        """One entry per device name.
+
+        Names are stored rather than paths: ``/dev/input/eventN`` numbers
+        change with every reboot. Hardware often shows up as several devices
+        of the same name; they are read together.
+        """
+        combo.clear()
+        combo.addItem(ANY_DEVICE_LABEL, "")
+        self._devices = list_devices()
+        kinds: dict[str, set[str]] = {}
+        for info in self._devices:
+            kinds.setdefault(info.name, set()).update(info.kinds)
+        for name, found in kinds.items():
+            combo.addItem(f"{name} [{', '.join(sorted(found))}]", name)
+
+    def _device_paths(self) -> list[str] | None:
+        """Where to listen for a recording; ``None`` means everywhere."""
+        device = str(self._parameter("DEVICE"))
+        if not device or self._block is None or self._block.type_name != "INPUT":
+            return None  # an output's virtual device has no keys to press
+        return [info.path for info in self._devices if info.name == device] or [device]
+
+    # -- recording a key --------------------------------------------------
 
     def _disconnect_recorder(self) -> None:
         """Disconnect recording slots so callbacks never touch deleted widgets.
@@ -116,358 +461,15 @@ class PropertiesPanel(QWidget):
                 self._recorder.failed.disconnect(self._fail_slot)
             self._fail_slot = None
 
-    def _rebuild(self) -> None:
-        while self._form.count():
-            self._form.removeRow(0)
-        self._editors.clear()
-
-        if self._block is None:
-            self._title.setText("No block selected")
-            self._record_button = None
-            self._record_status = None
-            self._device_combo = None
-            return
-
-        self._title.setText(f"{self._block.type_name}  ·  {self._block.block_id}")
-        template = default_registry.create(self._block.type_name, self._block.block_id)
-        parameters = dict(self._block.parameters)
-        is_input = self._block.type_name == "INPUT"
-        is_output = self._block.type_name == "OUTPUT"
-        is_configurable = is_input or is_output
-        self._capture = self._block.type_name == "CAPTURE"
-        self._pixel_color = self._block.type_name == "PIXEL_COLOR"
-        self._region_compare = self._block.type_name == "REGION_COMPARE"
-        capture_like = self._capture or self._pixel_color or self._region_compare
-        if not is_configurable and not capture_like:
-            # Only INPUT/OUTPUT blocks expose device selection / recording;
-            # drop any stale references from a previously shown block.
-            self._record_button = None
-            self._record_status = None
-            self._device_combo = None
-        self._mode_combo: QComboBox | None = None
-        self._template_row: QWidget | None = None
-        self._template_edit: QLineEdit | None = None
-        self._region_edit: QLineEdit | None = None
-        self._reference_row: QWidget | None = None
-        self._reference_edit: QLineEdit | None = None
-
-        if self._capture:
-            self._build_capture_rows(template, parameters)
-        elif self._pixel_color:
-            self._build_pixel_color_rows(template, parameters)
-        elif self._region_compare:
-            self._build_region_compare_rows(template, parameters)
-        else:
-            for name, pin in template.inputs.items():
-                if pin.value is None:  # no default -> not a configurable parameter
-                    continue
-                if is_configurable and name == "DEVICE":
-                    continue  # replaced by the device picker row below
-                editor = self._editor(name, pin.dtype, parameters.get(name, pin.value))
-                if (
-                    is_configurable
-                    and name == "CODE"
-                    and isinstance(editor, QLineEdit)
-                ):
-                    self._attach_code_completer(editor)
-                self._form.addRow(QLabel(name), editor)
-                self._editors[name] = (editor, pin.dtype)
-            if is_configurable:
-                self._build_device_row(parameters, is_output=is_output)
-                self._build_record_row()
-
-    def _build_capture_rows(
-        self, template: Any, parameters: dict[str, Any]
-    ) -> None:
-        """Properties rows for a CAPTURE block (issue #18, Layer 4).
-
-        MODE is a combobox over all four measurement modes; TEMPLATE is shown
-        only in template mode; REGION gains a "Select region…" picker button.
-        """
-        assert self._block is not None
-
-        # MODE combobox: color / threshold / template / bar.
-        mode_combo = QComboBox()
-        mode_combo.addItems(CAPTURE_MODES)
-        mode_combo.setCurrentText(
-            str(parameters.get("MODE") or template.inputs["MODE"].value or "color")
-        )
-        mode_combo.setToolTip(PIN_DESCRIPTIONS["MODE"])
-
-        region_edit = QLineEdit(str(parameters.get("REGION") or ""))
-        region_edit.setToolTip(PIN_DESCRIPTIONS["REGION"])
-
-        pick_button = QPushButton("Select region…")
-        pick_button.setToolTip(
-            "Grab a full-screen frame and drag a rectangle to define the region"
-        )
-
-        unit_combo = QComboBox()
-        unit_combo.addItems(CAPTURE_UNITS)
-        unit_combo.setCurrentText(
-            str(parameters.get("UNIT") or template.inputs["UNIT"].value or "pixels")
-        )
-        unit_combo.setToolTip(PIN_DESCRIPTIONS["UNIT"])
-
-        template_edit = QLineEdit(str(parameters.get("TEMPLATE") or ""))
-        template_edit.setToolTip(PIN_DESCRIPTIONS["TEMPLATE"])
-
-        def on_mode_changed(text: str) -> None:
-            self._set_value("MODE", text)
-            self._set_template_visibility(text == "template")
-
-        mode_combo.currentTextChanged.connect(on_mode_changed)
-        region_edit.textChanged.connect(partial(self._set_value, "REGION"))
-        pick_button.clicked.connect(self._pick_region)
-        unit_combo.currentTextChanged.connect(partial(self._set_value, "UNIT"))
-        template_edit.textChanged.connect(partial(self._set_value, "TEMPLATE"))
-
-        self._mode_combo = mode_combo
-        self._region_edit = region_edit
-        self._template_edit = template_edit
-
-        self._form.addRow(QLabel("MODE"), mode_combo)
-
-        region_row = QWidget()
-        region_layout = QHBoxLayout(region_row)
-        region_layout.setContentsMargins(0, 0, 0, 0)
-        region_layout.addWidget(region_edit, 1)
-        region_layout.addWidget(pick_button)
-        self._form.addRow(QLabel("REGION"), region_row)
-
-        self._form.addRow(QLabel("UNIT"), unit_combo)
-
-        template_row = QWidget()
-        template_layout = QHBoxLayout(template_row)
-        template_layout.setContentsMargins(0, 0, 0, 0)
-        template_layout.addWidget(template_edit, 1)
-        self._template_row = template_row
-        self._form.addRow(QLabel("TEMPLATE"), template_row)
-
-        # COLOR / TOLERANCE / LIMIT use the standard editors.
-        for name in ("COLOR", "TOLERANCE", "LIMIT"):
-            pin = template.inputs[name]
-            editor = self._editor(name, pin.dtype, parameters.get(name, pin.value))
-            self._form.addRow(QLabel(name), editor)
-            self._editors[name] = (editor, pin.dtype)
-
-        self._set_template_visibility(mode_combo.currentText() == "template")
-
-    def _set_template_visibility(self, show: bool) -> None:
-        if self._template_row is not None:
-            self._template_row.setVisible(show)
-        if self._template_edit is not None:
-            self._template_edit.setVisible(show)
-
-    def _set_reference_visibility(self, show: bool) -> None:
-        if self._reference_row is not None:
-            self._reference_row.setVisible(show)
-        if self._reference_edit is not None:
-            self._reference_edit.setVisible(show)
-
-    def _build_pixel_color_rows(
-        self, template: Any, parameters: dict[str, Any]
-    ) -> None:
-        """Properties rows for a PIXEL COLOR block (issue #18).
-
-        Standard editors for X/Y/COLOR/TOLERANCE plus a "Pick pixel…"
-        button that grabs a full-screen frame and opens the pixel picker.
-        """
-        assert self._block is not None
-
-        for name in ("X", "Y", "COLOR", "TOLERANCE"):
-            pin = template.inputs[name]
-            editor = self._editor(name, pin.dtype, parameters.get(name, pin.value))
-            self._form.addRow(QLabel(name), editor)
-            self._editors[name] = (editor, pin.dtype)
-
-        pick_button = QPushButton("Pick pixel…")
-        pick_button.setToolTip(
-            "Grab a full-screen frame, click a pixel, and fill X, Y, COLOR from it"
-        )
-        pick_button.clicked.connect(self._pick_pixel)
-        self._form.addRow(pick_button)
-
-    def _build_region_compare_rows(
-        self, template: Any, parameters: dict[str, Any]
-    ) -> None:
-        """Properties rows for a REGION COMPARE block (issue #18).
-
-        REGION + MODE combobox (diff/shape/template); REFERENCE is shown
-        only in template mode; TOLERANCE uses the standard float editor.
-        """
-        assert self._block is not None
-
-        mode_combo = QComboBox()
-        mode_combo.addItems(REGION_COMPARE_MODES)
-        mode_combo.setCurrentText(
-            str(parameters.get("MODE") or template.inputs["MODE"].value or "diff")
-        )
-        mode_combo.setToolTip(PIN_DESCRIPTIONS.get("MODE", ""))
-
-        region_edit = QLineEdit(str(parameters.get("REGION") or ""))
-        region_edit.setToolTip(PIN_DESCRIPTIONS["REGION"])
-
-        reference_edit = QLineEdit(str(parameters.get("REFERENCE") or ""))
-        reference_edit.setToolTip(PIN_DESCRIPTIONS["REFERENCE"])
-        reference_row = QWidget()
-        reference_layout = QHBoxLayout(reference_row)
-        reference_layout.setContentsMargins(0, 0, 0, 0)
-        reference_layout.addWidget(reference_edit, 1)
-
-        def on_mode_changed(text: str) -> None:
-            self._set_value("MODE", text)
-            self._set_reference_visibility(text == "template")
-
-        mode_combo.currentTextChanged.connect(on_mode_changed)
-        region_edit.textChanged.connect(partial(self._set_value, "REGION"))
-        reference_edit.textChanged.connect(partial(self._set_value, "REFERENCE"))
-
-        self._mode_combo = mode_combo
-        self._region_edit = region_edit
-        self._reference_row = reference_row
-        self._reference_edit = reference_edit
-
-        self._form.addRow(QLabel("MODE"), mode_combo)
-        self._form.addRow(QLabel("REGION"), region_edit)
-        self._form.addRow(QLabel("REFERENCE"), reference_row)
-
-        pin = template.inputs["TOLERANCE"]
-        editor = self._editor("TOLERANCE", pin.dtype, parameters.get("TOLERANCE", pin.value))
-        self._form.addRow(QLabel("TOLERANCE"), editor)
-        self._editors["TOLERANCE"] = (editor, pin.dtype)
-
-        self._set_reference_visibility(mode_combo.currentText() == "template")
-
-    def _pick_pixel(self) -> None:
-        """Open the full-screen pixel picker and write X/Y/COLOR to the block."""
-        assert self._block is not None
-        dialog = PixelPickerDialog(parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        result = dialog.pixel()
-        if result is None:
-            return
-        x, y, b, g, r = result
-        self._set_value("X", x)
-        self._set_value("Y", y)
-        self._set_value("COLOR", f"{b},{g},{r}")
-
-    def _pick_region(self) -> None:
-        """Open the full-screen region picker and write the result to REGION."""
-        assert self._block is not None and self._region_edit is not None
-        dialog = RegionPickerDialog(parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        rect = dialog.region()
-        if rect is None:
-            return
-        spec = f"{rect.x()},{rect.y()},{rect.width()},{rect.height()}"
-        self._region_edit.setText(spec)
-        self._set_value("REGION", spec)
-
-    @staticmethod
-    def _attach_code_completer(editor: QLineEdit) -> None:
-        """Suggest evdev code names (``KEY_A``, ``BTN_LEFT``, …) while typing."""
-        completer = QCompleter(code_names(), editor)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        editor.setCompleter(completer)
-
-    def _build_device_row(self, parameters: dict[str, Any], *, is_output: bool = False) -> None:
-        assert self._block is not None
-        combo = QComboBox()
-        combo.setEditable(True)
-        if is_output:
-            self._populate_output_devices(combo)
-            combo.setToolTip(
-                "Virtual output device name (created lazily by the OUTPUT block)."
-            )
-            refresh_tooltip = "Virtual output devices are created by name; nothing to rescan"
-        else:
-            self._populate_devices(combo)
-            combo.setToolTip(
-                "evdev input device to read (e.g. /dev/input/event0)."
-            )
-            refresh_tooltip = "Re-scan /dev/input for available devices"
-
-        def device_changed(index: int) -> None:
-            block = self._block
-            if block is None:
-                return
-            data = combo.itemData(index)
-            path = data if isinstance(data, str) else combo.currentText()
-            block.parameters["DEVICE"] = path
-            self.parametersChanged.emit()
-
-        combo.currentIndexChanged.connect(device_changed)
-
-        current = str(parameters.get("DEVICE") or "")
-        match = next(
-            (
-                index
-                for index in range(combo.count())
-                if combo.itemData(index) == current
-            ),
-            None,
-        )
-        if match is not None:
-            combo.setCurrentIndex(match)
-        elif current:
-            combo.setEditText(current)
-
-        def refresh_devices() -> None:
-            if is_output:
-                self._populate_output_devices(combo)
-            else:
-                self._populate_devices(combo)
-
-        refresh = QPushButton("Refresh")
-        refresh.setToolTip(refresh_tooltip)
-        refresh.clicked.connect(refresh_devices)
-
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(combo, 1)
-        layout.addWidget(refresh)
-        self._device_combo = combo
-        self._form.addRow(QLabel("Device"), row)
-
-    def _populate_output_devices(self, combo: QComboBox) -> None:
-        """Fill the output device combo with suggested virtual device names.
-
-        Virtual uinput devices are created lazily by name (there is nothing to
-        discover under /dev/input), so the presets double as the pickable
-        targets and the combo stays editable for a free-form device name.
-        """
-        combo.blockSignals(True)
-        combo.clear()
-        for name in OUTPUT_DEVICE_PRESETS:
-            combo.addItem(name, name)
-        combo.blockSignals(False)
-
-    def _populate_devices(self, combo: QComboBox) -> None:
-        combo.blockSignals(True)
-        combo.clear()
-        try:
-            devices = list_devices()
-        except OSError:
-            devices = []
-        for info in devices:
-            kinds = ", ".join(sorted(info.kinds))
-            combo.addItem(f"{info.name} [{kinds}] ({info.path})", info.path)
-        combo.blockSignals(False)
-
-    def _build_record_row(self) -> None:
-        assert self._block is not None
+    def _build_record_row(self, *, is_output: bool) -> None:
         button = QPushButton("Record key/button…")
         button.setToolTip(
-            "Record a key press or button click from the selected input "
-            "device and write its evdev code name (e.g. KEY_Q, BTN_LEFT) "
-            "into the CODE field"
+            "Press the key or button to send, and its name is filled in as CODE"
+            if is_output
+            else "Press a key or button on the selected device, and its name is filled in as CODE"
         )
         status = QLabel("")
+        status.setWordWrap(True)
         # Let the active palette supply the text color so the status label
         # follows the light/dark theme instead of a hardcoded hex color
         # (issue #20 acceptance: no hardcoded hex in GUI painting code).
@@ -476,29 +478,19 @@ class PropertiesPanel(QWidget):
         self._record_status = status
 
         def start_recording() -> None:
-            block = self._block
-            if block is None:
-                return
-            path = str(block.parameters.get("DEVICE") or "")
-            self._recorder.start([path] if path else None)
             button.setEnabled(False)
-            status.setText("recording… press a key or button on the device")
+            status.setText("recording… press a key or button")
+            # The window sees the key press too: it must not end up in a text field.
+            self.setFocus()
+            self._recorder.start(self._device_paths())
 
         def on_recorded(code_name: str) -> None:
-            # The recorder outlives the record row: a queued ``recorded``
-            # signal may arrive after _rebuild() deleted these widgets. Ignore
-            # events from any build other than the current one (`is` on a
-            # deleted PySide wrapper compares Python identity only, so it is
-            # safe even once the C++ object is gone).
+            # A queued signal may arrive after _rebuild() deleted these widgets.
             if self._record_button is not button:
                 return
             button.setEnabled(True)
             status.setText(f"recorded {code_name}")
-            editor = self._editors.get("CODE")
-            if editor is not None:
-                edit_widget = editor[0]
-                if isinstance(edit_widget, QLineEdit):
-                    edit_widget.setText(code_name)
+            self._show_value("CODE", code_name)
 
         def on_failed(message: str) -> None:
             if self._record_button is not button:
@@ -513,43 +505,8 @@ class PropertiesPanel(QWidget):
         self._recorder.failed.connect(on_failed)
 
         row = QWidget()
-        layout = QHBoxLayout(row)
+        layout = QVBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(button)
-        layout.addWidget(status, 1)
+        layout.addWidget(status)
         self._form.addRow(QLabel("Record"), row)
-
-    def _editor(
-        self, name: str, dtype: PinDType, value: bool | int | float | str | None
-    ) -> QWidget:
-        if dtype is PinDType.BOOL:
-            checkbox = QCheckBox()
-            checkbox.setChecked(bool(value))
-            checkbox.setToolTip(f"Set the boolean value of input pin {name}")
-            checkbox.toggled.connect(partial(self._set_value, name))
-            return checkbox
-        description = PIN_DESCRIPTIONS.get(name, f"Input pin {name} ({dtype.value}).")
-        if dtype is PinDType.INT:
-            spinbox = QSpinBox()
-            spinbox.setRange(-2_147_483_648, 2_147_483_647)
-            spinbox.setValue(int(value if isinstance(value, int) else 0))
-            spinbox.setToolTip(f"{name} (int) — {description}")
-            spinbox.valueChanged.connect(partial(self._set_value, name))
-            return spinbox
-        if dtype is PinDType.FLOAT:
-            float_spin = QDoubleSpinBox()
-            float_spin.setRange(-1e9, 1e9)
-            float_spin.setValue(float(value if isinstance(value, (int, float)) else 0.0))
-            float_spin.setToolTip(f"{name} (float) — {description}")
-            float_spin.valueChanged.connect(partial(self._set_value, name))
-            return float_spin
-        line_edit = QLineEdit(str(value if value is not None else ""))
-        line_edit.setToolTip(f"{name} (string) — {description}")
-        line_edit.textChanged.connect(partial(self._set_value, name))
-        return line_edit
-
-    def _set_value(self, name: str, value: bool | int | float | str) -> None:
-        if self._block is None:
-            return
-        self._block.parameters[name] = value
-        self.parametersChanged.emit()

@@ -10,10 +10,6 @@ from PySide6.QtCore import (
     QSettings,
 )
 
-from input_automation.engine.registry import default_registry
-from input_automation.engine.wires import (
-    WireGraph,
-)
 from input_automation.gui.canvas import BlockCanvas
 from input_automation.project import (
     Block as ProjectBlock,
@@ -27,6 +23,7 @@ from input_automation.project import (
 from input_automation.project import (
     Wire as ProjectWire,
 )
+from input_automation.project.runner import check_project
 
 
 def project_name(stem: str) -> str:
@@ -58,6 +55,7 @@ def canvas_to_project(canvas: BlockCanvas, name: str) -> Project:
                 type=item.type_name,
                 pins=pins,
                 parameters=dict(item.parameters),
+                position=(item.pos().x(), item.pos().y()),
             )
         )
     wires = [
@@ -73,23 +71,14 @@ def canvas_to_project(canvas: BlockCanvas, name: str) -> Project:
 
 
 def project_to_canvas(project: Project, canvas: BlockCanvas) -> None:
-    """Paint ``project`` onto ``canvas``, replacing the current diagram."""
-    graph: WireGraph = WireGraph()
-    for pblock in project.blocks:
-        block = default_registry.create(pblock.type, pblock.id)
-        for ppin in pblock.pins:
-            try:
-                pin = block.input(ppin.name)
-            except KeyError:
-                pin = block.output(ppin.name)
-            if ppin.default is not None:
-                pin.set(ppin.default)
-        graph.add_block(block)
-    for pwire in project.wires:
-        graph.connect(
-            pwire.src_block, pwire.src_pin, pwire.dst_block, pwire.dst_pin
-        )
-    canvas.from_graph(graph)
+    """Paint ``project`` onto ``canvas``, replacing the current diagram.
+
+    Raise an error, and leave the canvas as it is, if the project cannot run.
+    """
+    positions = {
+        block.id: block.position for block in project.blocks if block.position is not None
+    }
+    canvas.from_graph(check_project(project), positions)
 
 
 class RecentProjects:

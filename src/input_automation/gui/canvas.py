@@ -14,10 +14,11 @@ headless engine without opening any device or showing a window.
 
 from __future__ import annotations
 
-import contextlib
+from collections.abc import Mapping
 from typing import Any
 
 from PySide6.QtCore import (
+    QEvent,
     QLineF,
     QPointF,
     QRectF,
@@ -45,18 +46,21 @@ from input_automation.engine.pins import PinTypeError
 from input_automation.engine.registry import default_registry
 from input_automation.engine.wires import (
     DuplicateWireError,
+    InputAlreadyDrivenError,
     UnknownBlockError,
     UnknownPinError,
+    WireCycleError,
     WireGraph,
     WireGraphError,
     WireTypeError,
 )
-from input_automation.gui.items import BlockItem, WireItem
+from input_automation.gui.items import PORT_MARGIN, BlockItem, WireItem
 from input_automation.gui.palette import BLOCK_MIME, BlockPalette
-from input_automation.gui.theme import (
-    app_palette,
-)
-from input_automation.project.pins import PinDirection
+from input_automation.gui.theme import app_palette
+from input_automation.project.pins import PinDirection, can_connect
+
+COLUMN_WIDTH = 220  # spacing of automatically placed blocks
+ROW_HEIGHT = 190
 
 
 class _CanvasScene(QGraphicsScene):
@@ -72,6 +76,11 @@ class _CanvasScene(QGraphicsScene):
     def __init__(self, canvas: BlockCanvas) -> None:
         super().__init__(canvas)
         self._canvas = canvas
+        self._positions: dict[str, QPointF] = {}
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._positions = self._canvas.positions()
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: Any) -> None:
         super().mouseMoveEvent(event)
@@ -80,12 +89,17 @@ class _CanvasScene(QGraphicsScene):
     def mouseReleaseEvent(self, event: Any) -> None:
         super().mouseReleaseEvent(event)
         self._canvas._rewire_geometry()
+        if self._positions and self._positions != self._canvas.positions():
+            self._canvas.layoutChanged.emit()
+        self._positions = {}
 
 
 class BlockCanvas(QGraphicsView):
     """The editing canvas: movable blocks, click-to-wire pins, drag-in from the palette."""
 
-    graphChanged = Signal()
+    graphChanged = Signal()  # blocks, wires or parameters
+    layoutChanged = Signal()  # only block positions
+    wiringRefused = Signal(str)  # reason why a wire was not drawn
     selectionChanged = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -97,6 +111,8 @@ class BlockCanvas(QGraphicsView):
         self.setAcceptDrops(True)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setMinimumSize(640, 480)
+        self.viewport().setMouseTracking(True)  # the loose wire end follows the mouse
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
 
         self._palette: BlockPalette | None = None
         self._items: dict[str, BlockItem] = {}
@@ -125,6 +141,10 @@ class BlockCanvas(QGraphicsView):
 
     def block_items(self) -> list[BlockItem]:
         return list(self._items.values())
+
+    def positions(self) -> dict[str, QPointF]:
+        """Where every block is."""
+        return {block_id: item.pos() for block_id, item in self._items.items()}
 
     def has_block(self, block_id: str) -> bool:
         return block_id in self._items
@@ -168,7 +188,9 @@ class BlockCanvas(QGraphicsView):
         item._canvas = self
         if pos is None:
             pos = self._auto_pos
-            self._auto_pos = QPointF(self._auto_pos.x() + 28, self._auto_pos.y() + 28)
+            self._auto_pos = pos + QPointF(COLUMN_WIDTH, 0)
+            if self._auto_pos.x() > 4 * COLUMN_WIDTH:
+                self._auto_pos = QPointF(40, pos.y() + ROW_HEIGHT)
         item.setPos(pos)
         self._scene.addItem(item)
         self._items[block_id] = item
@@ -177,6 +199,8 @@ class BlockCanvas(QGraphicsView):
 
     def remove_block(self, block_id: str) -> None:
         item = self.block_item(block_id)
+        self._cancel_wiring()
+        self._cancel_rewire()
         for key in [k for k in self._wires if k[0] == block_id or k[2] == block_id]:
             self._remove_wire(key)
         self._scene.removeItem(item)
@@ -185,6 +209,7 @@ class BlockCanvas(QGraphicsView):
 
     def clear(self) -> None:
         self._cancel_wiring()
+        self._cancel_rewire()
         self._scene.clear()
         self._items.clear()
         self._wires.clear()
@@ -216,11 +241,17 @@ class BlockCanvas(QGraphicsView):
             dst_pin_obj = dst_item.input_pin(dst_pin)
         except KeyError as exc:
             raise UnknownPinError(str(exc)) from None
-        if src_pin_obj.dtype is not dst_pin_obj.dtype:
+        if not can_connect(src_pin_obj.dtype, dst_pin_obj.dtype):
             raise WireTypeError(
                 f"wire: pin type mismatch {src_block!r}.{src_pin!r} "
                 f"({src_pin_obj.dtype.value}) -> {dst_block!r}.{dst_pin!r} "
                 f"({dst_pin_obj.dtype.value})"
+            )
+        driver = next((k for k in self._wires if k[2:] == (dst_block, dst_pin)), None)
+        if driver is not None:
+            raise InputAlreadyDrivenError(
+                f"input {dst_block}.{dst_pin} is already wired to {driver[0]}.{driver[1]}; "
+                "delete that wire first"
             )
         wire = WireItem(src_block, src_pin, dst_block, dst_pin)
         wire.setLine(
@@ -240,55 +271,60 @@ class BlockCanvas(QGraphicsView):
             self._scene.removeItem(wire)
             self.graphChanged.emit()
 
+    def _connect(self, src_block: str, src_pin: str, dst_block: str, dst_pin: str) -> bool:
+        """Add a wire the user drew; tell them if it is not possible."""
+        try:
+            if self._leads_to(dst_block, src_block):
+                raise WireCycleError(
+                    f"{src_block} already depends on {dst_block}: a wire back would be a loop"
+                )
+            self.add_wire(src_block, src_pin, dst_block, dst_pin)
+        except WireGraphError as exc:
+            self.wiringRefused.emit(str(exc))
+            return False
+        return True
+
+    def _leads_to(self, start: str, target: str) -> bool:
+        """Whether signals from block ``start`` reach block ``target``."""
+        reached, pending = {start}, [start]
+        while pending:
+            block_id = pending.pop()
+            for src, _src_pin, dst, _dst_pin in self._wires:
+                if src == block_id and dst not in reached:
+                    reached.add(dst)
+                    pending.append(dst)
+        return target in reached
+
     def _cancel_rewire(self) -> None:
         self._rewire = None
 
-    def _attach_rewire(self, hit: tuple[str, str, PinDirection]) -> None:
-        """Reattach the rewire-pending wire to the clicked port.
+    def _attach_rewire(self, block_id: str, pin_name: str, direction: PinDirection) -> bool:
+        """Move the end of the selected wire to the clicked port.
 
-        An output click re-sources the wire; an input click re-targets it.
-        Conflicts (same block, duplicate wire, type mismatch) are refused.
+        An output re-sources the wire, an input re-targets it. Return whether
+        there was anything to do: clicking the end it already has is not.
         """
-        block_id, pin_name, direction = hit
         wire = self._rewire
         self._cancel_rewire()
-        if wire is None or wire.scene() is None:
-            return
+        if wire is None:
+            return False
+        old = wire.key
         if direction is PinDirection.OUTPUT:
-            if block_id == wire.src_block:
-                return
-            self._rewire_endpoint(wire, src_block=block_id, src_pin=pin_name)
-        elif direction is PinDirection.INPUT:
-            if block_id == wire.dst_block:
-                return
-            self._rewire_endpoint(wire, dst_block=block_id, dst_pin=pin_name)
-
-    def _rewire_endpoint(
-        self,
-        wire: WireItem,
-        src_block: str | None = None,
-        src_pin: str | None = None,
-        dst_block: str | None = None,
-        dst_pin: str | None = None,
-    ) -> None:
-        """Move one endpoint of ``wire``; restore the old wire on conflict."""
-        old_key = (wire.src_block, wire.src_pin, wire.dst_block, wire.dst_pin)
-        new_key = (
-            src_block if src_block is not None else wire.src_block,
-            src_pin if src_pin is not None else wire.src_pin,
-            dst_block if dst_block is not None else wire.dst_block,
-            dst_pin if dst_pin is not None else wire.dst_pin,
-        )
-        if new_key == old_key:
-            return
-        self._remove_wire(old_key)
-        try:
-            new_wire = self.add_wire(*new_key)
-        except WireGraphError:
-            # duplicate or type mismatch: put the original wire back
-            self.add_wire(*old_key)
+            new = (block_id, pin_name, *old[2:])
         else:
-            new_wire.setSelected(True)
+            new = (*old[:2], block_id, pin_name)
+        if new == old:
+            return False
+        self._remove_wire(old)
+        if self._connect(*new):
+            self._select_only(self._wires[new])
+        else:
+            self.add_wire(*old)
+        return True
+
+    def _select_only(self, item: QGraphicsItem) -> None:
+        self._scene.clearSelection()
+        item.setSelected(True)
 
     def has_wire(self, src_block: str, src_pin: str, dst_block: str, dst_pin: str) -> bool:
         return (src_block, src_pin, dst_block, dst_pin) in self._wires
@@ -299,19 +335,18 @@ class BlockCanvas(QGraphicsView):
     # -- interaction ------------------------------------------------------
 
     def ports_at(self, scene_pos: QPointF) -> list[tuple[str, str, PinDirection]]:
+        """Ports at or right next to ``scene_pos``, topmost block first."""
+        margin = QPointF(PORT_MARGIN, PORT_MARGIN)
         found: list[tuple[str, str, PinDirection]] = []
-        for item in self._scene.items(scene_pos):
-            if not isinstance(item, BlockItem):
-                continue
-            item_pos = item.mapFromScene(scene_pos)
-            for direction in (PinDirection.INPUT, PinDirection.OUTPUT):
-                pins = item.input_pins if direction is PinDirection.INPUT else item.output_pins
-                for _index, pin in enumerate(pins):
-                    if item.port_rect(pin.name, direction).contains(item_pos):
-                        found.append((item.block_id, pin.name, direction))
+        for item in self._scene.items(QRectF(scene_pos - margin, scene_pos + margin)):
+            if isinstance(item, BlockItem):
+                port = item.port_at(item.mapFromScene(scene_pos))
+                if port is not None:
+                    found.append((item.block_id, *port))
         return found
 
     def _start_wiring(self, src_block: str, src_pin: str) -> None:
+        self._cancel_wiring()
         self._wiring = (src_block, src_pin)
         item = self._items[src_block]
         start = item.port_scene_pos(src_pin, PinDirection.OUTPUT)
@@ -356,49 +391,29 @@ class BlockCanvas(QGraphicsView):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        scene_pos = self.mapToScene(event.pos())
+        scene_pos = self.mapToScene(event.position().toPoint())
         hits = self.ports_at(scene_pos)
-        if self._rewire is not None and hits:
-            # A wire awaits reattachment: an output port re-sources it, an
-            # input port re-targets it; conflicts are silently refused.
-            self._attach_rewire(hits[0])
+        if hits and self._attach_rewire(*hits[0]):
             return
         self._cancel_rewire()
-        wire_items = [
-            item
-            for item in self._scene.items(scene_pos)
-            if isinstance(item, WireItem)
-        ]
-        if wire_items:
-            self._cancel_wiring()
-            wire = wire_items[0]
-            wire.setSelected(True)
-            self._rewire = wire
+        if self._wiring is not None:  # second click: finish the wire
+            self._finish_wiring(hits)
             return
-        if hits:
-            block_id, pin_name, direction = hits[0]
-            if direction is PinDirection.OUTPUT:
-                if self._wiring == (block_id, pin_name):
-                    self._cancel_wiring()
-                else:
-                    self._start_wiring(block_id, pin_name)
-                return
-            if direction is PinDirection.INPUT and self._wiring is not None:
-                src_block, src_pin = self._wiring
-                if src_block != block_id:
-                    with contextlib.suppress(WireGraphError):
-                        # duplicate or type mismatch: silently refuse
-                        self.add_wire(src_block, src_pin, block_id, pin_name)
-                self._cancel_wiring()
-                return
-            self._cancel_wiring()
+        if hits and hits[0][2] is PinDirection.OUTPUT:
+            self._start_wiring(*hits[0][:2])
+            return
+        topmost = next(iter(self._scene.items(scene_pos)), None)
+        if isinstance(topmost, WireItem):
+            self._select_only(topmost)
+            self._rewire = topmost
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: Any) -> None:
         if self._wiring is not None and self._rubber is not None:
             item = self._items[self._wiring[0]]
             start = item.port_scene_pos(self._wiring[1], PinDirection.OUTPUT)
-            self._rubber.setLine(QLineF(start, self.mapToScene(event.pos())))
+            self._rubber.setLine(QLineF(start, self.mapToScene(event.position().toPoint())))
             return
         super().mouseMoveEvent(event)
 
@@ -418,18 +433,42 @@ class BlockCanvas(QGraphicsView):
                 return block_id, pin_name
         return None
 
+    def _finish_wiring(self, hits: list[tuple[str, str, PinDirection]]) -> None:
+        """Wire the pending output to the port among ``hits``, if there is one."""
+        assert self._wiring is not None
+        src_block, src_pin = self._wiring
+        target = self._wiring_target(hits, src_block)
+        self._cancel_wiring()
+        if target is not None:
+            self._connect(src_block, src_pin, *target)
+        elif any(direction is PinDirection.INPUT for _block, _pin, direction in hits):
+            self.wiringRefused.emit("a block cannot be wired to itself")
+
     def mouseReleaseEvent(self, event: Any) -> None:
-        if self._wiring is not None:
-            hits = self.ports_at(self.mapToScene(event.pos()))
-            target = self._wiring_target(hits, self._wiring[0])
-            if target is not None:
-                src_block, src_pin = self._wiring
-                with contextlib.suppress(WireGraphError):
-                    # duplicate or type mismatch: silently refuse
-                    self.add_wire(src_block, src_pin, *target)
-            self._cancel_wiring()
+        if self._wiring is None:
+            super().mouseReleaseEvent(event)
             return
-        super().mouseReleaseEvent(event)
+        hits = self.ports_at(self.mapToScene(event.position().toPoint()))
+        on_source = (*self._wiring, PinDirection.OUTPUT) in hits
+        if on_source and self._wiring_target(hits, self._wiring[0]) is None:
+            return  # a click, not a drag: the next click picks the input
+        self._finish_wiring(hits)
+
+    def wheelEvent(self, event: Any) -> None:
+        """Ctrl+wheel zooms."""
+        if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            super().wheelEvent(event)
+            return
+        factor = 1.0015 ** event.angleDelta().y()
+        if 0.2 <= self.transform().m11() * factor <= 4.0:
+            self.scale(factor, factor)
+        event.accept()
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.PaletteChange:
+            for wire in self._wires.values():
+                wire.refresh_pen()
+        super().changeEvent(event)
 
     def keyPressEvent(self, event: Any) -> None:
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -444,11 +483,10 @@ class BlockCanvas(QGraphicsView):
     def _delete_selected(self) -> None:
         for item in list(self._scene.selectedItems()):
             if isinstance(item, WireItem):
-                key = (item.src_block, item.src_pin, item.dst_block, item.dst_pin)
-                if key in self._wires:
-                    self._remove_wire(key)
+                self._remove_wire(item.key)
             elif isinstance(item, BlockItem):
                 self.remove_block(item.block_id)
+        self._cancel_rewire()
 
     def _block_moved(self, block_item: BlockItem) -> None:
         del block_item  # recompute all wires; simple and robust
@@ -517,33 +555,36 @@ class BlockCanvas(QGraphicsView):
             graph.connect(src_block, src_pin, dst_block, dst_pin)
         return graph
 
-    def from_graph(self, graph: WireGraph) -> None:
-        """Paint ``graph`` onto the canvas (layers on top of the current scene)."""
+    def from_graph(
+        self, graph: WireGraph, positions: Mapping[str, tuple[float, float]] | None = None
+    ) -> None:
+        """Replace the current diagram with ``graph``.
+
+        Blocks without an entry in ``positions`` are arranged in columns by
+        their depth. Raise :class:`WireCycleError` (and change nothing) if the
+        graph has a cycle.
+        """
+        order = graph.topological_order()
         self.clear()
-        order = graph.topological_order()  # WireCycleError propagates
+        positions = positions or {}
         depth: dict[str, int] = {}
+        next_y: dict[int, float] = {}
         for block_id in order:
+            column = max((depth[p] + 1 for p in graph.predecessors(block_id)), default=0)
+            depth[block_id] = column
+            if block_id in positions:
+                position = QPointF(*positions[block_id])
+            else:
+                position = QPointF(40 + column * COLUMN_WIDTH, next_y.get(column, 40))
             block = graph.block(block_id)
-            preds = graph.predecessors(block_id)
-            depth[block_id] = 0 if not preds else 1 + max(depth[p] for p in preds)
-        columns: dict[int, list[str]] = {}
-        for block_id in order:
-            columns.setdefault(depth[block_id], []).append(block_id)
-        x = 40
-        for depth_level in sorted(columns):
-            y = 40
-            for block_id in columns[depth_level]:
-                block = graph.block(block_id)
-                parameters = {
-                    name: pin.value
-                    for name, pin in block.inputs.items()
-                    if pin.value is not None
-                }
-                self.add_block(block.type_name, block_id, QPointF(x, y), parameters)
-                y += 140
-            x += 220
+            parameters = {
+                name: pin.value for name, pin in block.inputs.items() if pin.value is not None
+            }
+            item = self.add_block(block.type_name, block_id, position, parameters)
+            next_y[column] = max(next_y.get(column, 40), item.sceneBoundingRect().bottom() + 40)
         for wire in graph.wires():
             self.add_wire(wire.src_block, wire.src_pin, wire.dst_block, wire.dst_pin)
+        self.centerOn(self._scene.itemsBoundingRect().center())
 
 
 class _CanvasViewport(QWidget):

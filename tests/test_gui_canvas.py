@@ -534,16 +534,16 @@ class TestRewire:
         canvas.add_block("AND", "b")
         canvas.add_block("TON", "t")
         canvas.add_wire("a", "Q", "t", "IN")
-        canvas.add_wire("b", "Q", "t", "IN")
+        canvas.add_wire("a", "Q", "b", "IN1")
+        canvas.block_item("b").setPos(40, 400)  # not on top of the wire
         wire = canvas._wires[("a", "Q", "t", "IN")]
-        b_port = canvas.block_item("b").port_scene_pos("Q", PinDirection.OUTPUT)
+        b_port = canvas.block_item("b").port_scene_pos("IN1", PinDirection.INPUT)
 
-        self._press(canvas, wire.line().center())
-        self._press(canvas, b_port)
+        with qtbot.waitSignal(canvas.wiringRefused):
+            self._press(canvas, wire.line().center())
+            self._press(canvas, b_port)
 
-        assert canvas.has_wire("a", "Q", "t", "IN")
-        assert canvas.has_wire("b", "Q", "t", "IN")
-        assert len(canvas.wires()) == 2
+        assert set(canvas.wires()) == {("a", "Q", "t", "IN"), ("a", "Q", "b", "IN1")}
 
     def test_rewire_refuses_type_mismatch(self, qtbot) -> None:  # type: ignore[no-untyped-def]
         canvas = BlockCanvas()
@@ -870,15 +870,11 @@ class TestPropertiesPanel:
         panel = PropertiesPanel()
         qtbot.addWidget(panel)
 
-        for type_name in ("INPUT", "OUTPUT"):
-            panel.set_block(canvas.add_block(type_name, type_name.lower()))
-            assert panel._device_combo is not None
-            refresh = next(
-                button
-                for button in panel.findChildren(QPushButton)
-                if button.text() == "Refresh"
-            )
-            assert refresh.toolTip()
+        panel.set_block(canvas.add_block("INPUT", "i"))
+        refresh = next(
+            button for button in panel.findChildren(QPushButton) if button.text() == "Refresh"
+        )
+        assert refresh.toolTip()
 
     def test_palette_items_have_tooltips(self, qtbot) -> None:
         palette = BlockPalette()
@@ -1545,10 +1541,14 @@ class TestInputConfig:
         ]
         panel = self._panel(qtbot, monkeypatch, devices)
         assert panel._device_combo is not None
-        assert panel._device_combo.count() == 2
-        assert panel._device_combo.itemData(0) == "/dev/input/event0"
-        assert panel._device_combo.itemData(1) == "/dev/input/event1"
-        assert "Test Keyboard" in panel._device_combo.itemText(0)
+        combo = panel._device_combo
+        assert [combo.itemData(i) for i in range(combo.count())] == [
+            "",
+            "Test Keyboard",
+            "Test Mouse",
+        ]
+        assert combo.currentText() == "Any device"
+        assert "Test Keyboard [keyboard]" in combo.itemText(1)
 
     def test_device_selection_stored_in_block_parameters(
         self, qtbot, monkeypatch
@@ -1564,18 +1564,15 @@ class TestInputConfig:
         panel = self._panel(qtbot, monkeypatch, devices)
         item = panel._block
         assert item is not None
-        # addItem() pre-selects index 0 with signals blocked, so move away first
-        panel._device_combo.setCurrentIndex(-1)
         with qtbot.waitSignal(panel.parametersChanged):
-            panel._device_combo.setCurrentIndex(0)
-        assert item.parameters == {"DEVICE": "/dev/input/event0"}
+            panel._device_combo.setCurrentIndex(1)
+        assert item.parameters == {"DEVICE": "Test Keyboard"}
 
     def test_typed_device_path_is_kept(self, qtbot, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         panel = self._panel(qtbot, monkeypatch, [])
         item = panel._block
         assert item is not None
         panel._device_combo.setEditText("/dev/input/event9")
-        panel._device_combo.currentIndexChanged.emit(-1)
         assert item.parameters == {"DEVICE": "/dev/input/event9"}
 
     def test_code_editor_offers_code_name_completer(
@@ -1618,10 +1615,8 @@ class TestInputConfig:
             )
         ]
         panel = self._panel(qtbot, monkeypatch, devices, recorder_cls=_FakeRecorder)
-        # addItem() pre-selects index 0 with signals blocked, so move away first
-        panel._device_combo.setCurrentIndex(-1)
         with qtbot.waitSignal(panel.parametersChanged):
-            panel._device_combo.setCurrentIndex(0)
+            panel._device_combo.setCurrentIndex(1)
 
         record = next(
             button
@@ -1722,7 +1717,6 @@ class TestOutputConfig:
         item = panel._block
         assert item is not None
         panel._device_combo.setEditText("out-kb")
-        panel._device_combo.currentIndexChanged.emit(-1)
         assert item.parameters == {"DEVICE": "out-kb"}
 
     def test_output_code_editor_offers_code_name_completer(
@@ -1735,7 +1729,7 @@ class TestOutputConfig:
         assert "KEY_A" in completer.model().stringList()
         assert "BTN_LEFT" in completer.model().stringList()
 
-    def test_output_record_button_starts_recorder_for_selected_device(
+    def test_output_record_button_listens_on_all_devices(
         self, qtbot, monkeypatch
     ) -> None:
         started: list[object] = []
@@ -1772,7 +1766,7 @@ class TestOutputConfig:
         record.click()
         recorder = panel._recorder
         assert isinstance(recorder, _FakeRecorder)
-        assert recorder.started_paths == ["virtual-keyboard"]
+        assert recorder.started_paths is None  # any device: the virtual one has no keys
         assert not record.isEnabled()
         assert panel._record_status.text().startswith("recording")
 

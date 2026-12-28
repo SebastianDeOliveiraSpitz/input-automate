@@ -14,9 +14,13 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QWidget
 
-from input_automation.gui.region_picker import PixelPickerDialog, RegionPickerDialog
+from input_automation.gui.region_picker import (
+    PixelPickerDialog,
+    RegionPickerDialog,
+    grab_behind,
+)
 
 
 def _frame() -> np.ndarray:
@@ -26,6 +30,7 @@ def _frame() -> np.ndarray:
 def _fire(dialog: RegionPickerDialog, kind: QEvent.Type, pos: QPoint) -> None:
     event = QMouseEvent(
         kind,
+        QPointF(pos),
         QPointF(pos),
         Qt.MouseButton.LeftButton,
         Qt.MouseButton.LeftButton,
@@ -71,6 +76,49 @@ def test_drag_reports_region_in_frame_pixels(qtbot) -> None:  # type: ignore[no-
     assert region is not None
     # widget (20,20)->(10,10), widget (60,100)->(30,50) in frame pixels
     assert region == QRect(10, 10, 20, 40)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        ((-40, -40), (100, 100), QRect(0, 0, 50, 50)),  # started beside the frame
+        ((100, 100), (500, 500), QRect(50, 50, 50, 50)),  # ended beside the frame
+        ((60, 100), (20, 20), QRect(10, 10, 20, 40)),  # dragged backwards
+        ((21, 21), (59, 99), QRect(10, 10, 20, 40)),  # half pixels count
+    ],
+)
+def test_region_never_leaves_the_frame(qtbot, start, end, expected) -> None:  # type: ignore[no-untyped-def]
+    dialog = RegionPickerDialog(frame=_frame())
+    qtbot.addWidget(dialog)
+    dialog.resize(200, 200)
+    _fire(dialog, QEvent.Type.MouseButtonPress, QPoint(*start))
+    _fire(dialog, QEvent.Type.MouseButtonRelease, QPoint(*end))
+    assert dialog.region() == expected
+
+
+def test_failed_capture_is_explained(qtbot) -> None:  # type: ignore[no-untyped-def]
+    def grabber() -> np.ndarray:
+        raise RuntimeError("no desktop session")
+
+    dialog = RegionPickerDialog(grabber=grabber)
+    qtbot.addWidget(dialog)
+    assert "no desktop session" in dialog._hint.text()
+    assert not dialog._ok_button.isEnabled()
+
+
+def test_window_is_hidden_while_grabbing(qtbot) -> None:  # type: ignore[no-untyped-def]
+    window = QWidget()
+    qtbot.addWidget(window)
+    window.show()
+    visible: list[bool] = []
+
+    def grabber() -> np.ndarray:
+        visible.append(window.isVisible())
+        return _frame()
+
+    grab_behind(window, grabber)
+    assert visible == [False]
+    assert window.isVisible()
 
 
 def test_accept_without_selection_is_ignored(qtbot) -> None:  # type: ignore[no-untyped-def]
@@ -135,6 +183,7 @@ def test_pixel_picker_reports_clicked_pixel(qtbot) -> None:  # type: ignore[no-u
 
     event = QMouseEvent(
         QEvent.Type.MouseButtonPress,
+        QPointF(80, 60),
         QPointF(80, 60),  # widget (80, 60) -> frame (40, 30)
         Qt.MouseButton.LeftButton,
         Qt.MouseButton.LeftButton,
