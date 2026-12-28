@@ -3,6 +3,7 @@
 import contextlib
 import json
 import logging
+import signal
 import sys
 import threading
 import time
@@ -11,15 +12,16 @@ from typing import Annotated
 
 import cv2
 import typer
-from evdev import ecodes
 
 from input_automation import __version__
 from input_automation.capture.base import CaptureError
-from input_automation.capture.factory import BACKEND_NAMES, create_backend
+from input_automation.capture.factory import BACKEND_NAMES, REAL_BACKENDS, grab_first_frame
 from input_automation.devices.discovery import list_devices
+from input_automation.devices.keys import resolve_evdev_code
 from input_automation.devices.listener import DeviceListener
-from input_automation.engine import ScanExecutor
-from input_automation.engine.scan import InputReader, OutputWriter
+from input_automation.engine import ScanExecutor, WireGraph
+from input_automation.io.bundle import IOBundle
+from input_automation.io.capture import CaptureInputProvider
 from input_automation.io.evdev import EvdevInputProvider
 from input_automation.io.uinput import UinputOutputProvider
 from input_automation.output.virtual import (
@@ -30,7 +32,7 @@ from input_automation.output.virtual import (
 from input_automation.project import Project, load_project, save_project
 from input_automation.project.runner import (
     ProjectRunError,
-    build_graph,
+    check_project,
     run_project,
 )
 from input_automation.vision.primitives import (
@@ -39,8 +41,6 @@ from input_automation.vision.primitives import (
     region_crop,
     template_match,
 )
-
-logger = logging.getLogger(__name__)
 
 app = typer.Typer(help="Automate inputs on Linux (Wayland).")
 
@@ -131,11 +131,9 @@ def monitor(
                 "Hint: add your user to the 'input' group or install the udev rule.",
                 err=True,
             )
-        for event in listener:
-            if json_output:
-                typer.echo(json.dumps(event.as_dict()))
-            else:
-                typer.echo(event.describe())
+        with contextlib.suppress(KeyboardInterrupt):
+            for event in listener:
+                typer.echo(json.dumps(event.as_dict()) if json_output else event.describe())
 
 
 @app.command("test-output")
@@ -146,8 +144,8 @@ def test_output_cmd(
     dry_run: bool = typer.Option(False, help="Record events instead of sending them."),
 ) -> None:
     """Send test events through a virtual device (move / click / keys)."""
-    code = ecodes.ecodes.get(key)
-    if not isinstance(code, int):
+    code = resolve_evdev_code(key)
+    if code is None or key.startswith(("ABS_", "REL_", "BTN_")):
         typer.echo(f"error: unknown key name {key!r}", err=True)
         raise typer.Exit(2)
 
@@ -177,6 +175,7 @@ def test_output_cmd(
 
 
 _DEFAULT_SCREENSHOT = Path("screenshot.png")
+AUTO_BACKEND = "auto"
 
 
 @project_app.command("new")
@@ -204,7 +203,7 @@ def project_new(
         raise typer.Exit(1)
     try:
         save_project(project, path)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     typer.echo(f"created {path} (project {project_name!r})")
@@ -217,7 +216,7 @@ def project_open(
     """Load a project file and print a summary of blocks and wires."""
     try:
         project = load_project(path)
-    except (FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         typer.echo(f"error: {path}: {exc}", err=True)
         raise typer.Exit(1) from None
     typer.echo(f"{path}: project {project.name!r} (v{project.version})")
@@ -240,10 +239,14 @@ def project_open(
 def project_validate(
     path: Annotated[Path, typer.Argument(help="Project file to validate.")],
 ) -> None:
-    """Validate a project file against the schema."""
+    """Check that a project file is well-formed and can run."""
     try:
         project = load_project(path)
-    except (FileNotFoundError, ValueError) as exc:
+        check_project(project)
+    except ProjectRunError as exc:
+        typer.echo(f"{path}: invalid project: {exc.message}", err=True)
+        raise typer.Exit(1) from None
+    except (OSError, ValueError) as exc:
         typer.echo(f"{path}: invalid project: {exc}", err=True)
         raise typer.Exit(1) from None
     typer.echo(
@@ -290,21 +293,28 @@ def project_run(
             "(DEVICE/CODE pins of each OUTPUT block).",
         ),
     ] = False,
+    screen: Annotated[
+        bool,
+        typer.Option(
+            "--screen",
+            help="Let CAPTURE, PIXEL_COLOR and REGION_COMPARE blocks see the real screen.",
+        ),
+    ] = False,
 ) -> None:
     """Headless run: load the project and execute it through the scan engine.
 
     By default the run is one-shot: execute ``--cycles`` scan cycles (default 1)
-    and exit, printing resulting output pin values. Without --evdev/--uinput the
-    run is purely combinational (inputs keep defaults, outputs discarded), safe
-    on any box.
+    and exit, printing resulting output pin values. Without --evdev, --uinput and
+    --screen the run is a simulation (inputs keep defaults, outputs are
+    discarded, timers advance by the cycle time), safe on any box.
 
     With --forever the engine runs as a background scan engine: cycles repeat at
-    the fixed cycle time until interrupted, reading evdev inputs and writing
-    uinput outputs when those flags are given. Use --verbose to log every cycle.
+    the fixed cycle time until interrupted, using the real devices and screen
+    when those flags are given. Use --verbose to log every cycle.
     """
     try:
         project = load_project(path)
-    except (FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         typer.echo(f"error: {path}: {exc}", err=True)
         raise typer.Exit(1) from None
     if forever and cycles != 1:
@@ -312,77 +322,74 @@ def project_run(
             "error: --forever and --cycles are mutually exclusive", err=True
         )
         raise typer.Exit(1)
-    read_inputs: EvdevInputProvider | None = EvdevInputProvider() if evdev else None
-    write_outputs: UinputOutputProvider | None = UinputOutputProvider() if uinput else None
+    inputs = [EvdevInputProvider()] if evdev else []
+    io = IOBundle(
+        [*inputs, CaptureInputProvider()] if screen else inputs,
+        [UinputOutputProvider()] if uinput else [],
+    )
     try:
         if forever:
-            _run_forever(project, read_inputs, write_outputs)
+            _run_forever(project, io)
             return
         results = run_project(
             project,
             cycles=cycles,
-            read_inputs=read_inputs,
-            write_outputs=write_outputs,
+            read_inputs=io.read,
+            write_outputs=io.write,
+            paced=evdev or uinput or screen,
         )
+        _report_problems(io, set())
     except ProjectRunError as exc:
         typer.echo(f"error: {exc.message}", err=True)
         raise typer.Exit(1) from None
     finally:
-        for provider in (read_inputs, write_outputs):
-            if provider is not None:
-                with contextlib.suppress(Exception):
-                    provider.close()
-    if not forever:
-        typer.echo(
-            f"project {project.name!r}: {len(project.blocks)} blocks, "
-            f"{len(project.wires)} wires — ran {cycles} cycle(s)"
-        )
-        for block_id in sorted(results):
-            outputs = results[block_id]
-            if not outputs:
-                continue
-            pin_values = ", ".join(
-                f"{name}={value!r}" for name, value in outputs.items()
-            )
-            typer.echo(f"  {block_id}: {pin_values}")
+        io.close()
+    typer.echo(
+        f"project {project.name!r}: {len(project.blocks)} blocks, "
+        f"{len(project.wires)} wires — ran {cycles} cycle(s)"
+    )
+    for block_id in sorted(results):
+        outputs = results[block_id]
+        if not outputs:
+            continue
+        pin_values = ", ".join(f"{name}={value!r}" for name, value in outputs.items())
+        typer.echo(f"  {block_id}: {pin_values}")
 
 
-def _run_forever(
-    project: Project,
-    read_inputs: InputReader | None,
-    write_outputs: OutputWriter | None,
-) -> None:
+def _report_problems(io: IOBundle, known: set[str]) -> None:
+    """Print problems not in ``known`` yet and add them to it."""
+    for problem in io.problems:
+        if problem not in known:
+            known.add(problem)
+            typer.echo(f"warning: {problem}", err=True)
+
+
+def _run_forever(project: Project, io: IOBundle) -> None:
     """Run ``project`` as a background scan engine until interrupted.
 
-    Repeats scan cycles at the executor's fixed cycle time: each cycle reads
-    inputs (evdev when wired), evaluates every block in dependency order, and
-    writes outputs (uinput when wired). Every cycle is logged at DEBUG level
-    (visible with --verbose). Ctrl+C stops the engine gracefully.
+    Ctrl+C and SIGTERM (e.g. ``systemctl stop``) end it gracefully, so that no
+    key stays pressed. Every cycle is logged at DEBUG level (--verbose).
     """
-    graph = build_graph(project)
-    executor = ScanExecutor(
-        graph,
-        read_inputs=read_inputs,
-        write_outputs=write_outputs,
-    )
+    graph = check_project(project)
+    known: set[str] = set()
+
+    def write(graph: WireGraph) -> None:
+        io.write(graph)
+        _report_problems(io, known)
+
+    executor = ScanExecutor(graph, read_inputs=io.read, write_outputs=write)
     stop_event = threading.Event()
-    cycle = 0
-    typer.echo(
-        f"project {project.name!r}: background scan engine running "
-        f"(Ctrl+C to stop)..."
-    )
+    io.open(graph)
+    typer.echo(f"project {project.name!r}: background scan engine running (Ctrl+C to stop)...")
+    previous = signal.signal(signal.SIGTERM, lambda *_args: stop_event.set())
     try:
-        while not stop_event.is_set():
-            cycle += 1
-            elapsed = executor.run_once()
-            logger.debug("scan cycle %d in %.4fs", cycle, elapsed)
-            remaining = executor.cycle_time_s - elapsed
-            if remaining > 0:
-                stop_event.wait(remaining)
+        executor.run_forever(stop_event)
     except KeyboardInterrupt:
-        stop_event.set()
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     typer.echo(
-        f"project {project.name!r}: scan engine stopped after {cycle} cycle(s)"
+        f"project {project.name!r}: scan engine stopped after {executor.cycle_count} cycle(s)"
     )
 
 
@@ -464,12 +471,14 @@ def analyze(
         raise typer.Exit(1)
 
     result: dict[str, object]
+    target = source
+    if region_box is not None:
+        try:
+            target = region_crop(source, *region_box)
+        except ValueError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
     if lower_upper is not None:
-        target = (
-            region_crop(source, *region_box)
-            if region_box is not None
-            else source
-        )
         value = (
             bar_fill_fraction(target, *lower_upper)
             if bar
@@ -490,56 +499,53 @@ def analyze(
         typer.echo(f"error: could not read template {template}", err=True)
         raise typer.Exit(1)
     try:
-        match = template_match(source, needle)
+        match = template_match(target, needle)
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    result = {"mode": "template", "x": match.x, "y": match.y, "score": round(match.score, 4)}
+    left, top = region_box[:2] if region_box is not None else (0, 0)
+    x, y = left + match.x, top + match.y  # relative to the whole image
+    result = {"mode": "template", "x": x, "y": y, "score": round(match.score, 4)}
     typer.echo(
-        json.dumps(result)
-        if json_output
-        else f"template: ({match.x}, {match.y}) score={match.score:.4f}"
+        json.dumps(result) if json_output else f"template: ({x}, {y}) score={match.score:.4f}"
     )
 
 
 @app.command()
-def gui() -> None:
+def gui(
+    path: Annotated[Path | None, typer.Argument(help="Project file to open.")] = None,
+) -> None:
     """Open the SPS/PLC visual programming GUI (drag-and-drop canvas)."""
     from input_automation.gui.canvas import run
 
-    run()
-
-
-
+    run(path)
 
 
 def _capture_one_frame(backend_name: str, output: Path, json_output: bool) -> None:
     """Grab a single frame from a capture backend and write it as PNG."""
+    names = REAL_BACKENDS if backend_name == AUTO_BACKEND else (backend_name,)
+    if not set(names) <= set(BACKEND_NAMES):
+        choices = ", ".join((AUTO_BACKEND, *BACKEND_NAMES))
+        typer.echo(
+            f"error: unknown capture backend {backend_name!r} (available: {choices})", err=True
+        )
+        raise typer.Exit(2)
     try:
-        backend = create_backend(backend_name)
-    except (ValueError, ModuleNotFoundError) as exc:
+        frame = grab_first_frame(names)
+    except CaptureError as exc:
+        # mutter/portal need a desktop session + system GStreamer/PyGObject
         typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(2) from None
-    try:
-        frame = backend.grab()  # manages its own start/stop lifecycle
-    except (CaptureError, RuntimeError, ModuleNotFoundError) as exc:
-        # mutter/portal need a GNOME session + system GStreamer/PyGObject
-        typer.echo(f"error: capture backend {backend_name!r} failed: {exc}", err=True)
         raise typer.Exit(1) from None
-    if not cv2.imwrite(str(output), frame.image):
+    try:
+        written = cv2.imwrite(str(output), frame.image)
+    except cv2.error:  # unknown file extension
+        written = False
+    if not written:
         typer.echo(f"error: could not write {output}", err=True)
         raise typer.Exit(1)
     if json_output:
-        typer.echo(
-            json.dumps(
-                {
-                    "path": str(output),
-                    "width": frame.width,
-                    "height": frame.height,
-                    "backend": backend_name,
-                }
-            )
-        )
+        info = {"path": str(output), "width": frame.width, "height": frame.height}
+        typer.echo(json.dumps({**info, "backend": backend_name}))
     else:
         typer.echo(f"saved {output} ({frame.width}x{frame.height})")
 
@@ -555,14 +561,11 @@ def capture(
         str,
         typer.Option(
             "--backend",
-            help=f"Capture backend ({', '.join(BACKEND_NAMES)}). 'mock' works everywhere.",
+            help=f"Capture backend ({', '.join(BACKEND_NAMES)}). '{AUTO_BACKEND}' takes the "
+            "first that can see the real screen; 'mock' is a test image.",
         ),
-    ] = "mock",
+    ] = AUTO_BACKEND,
     json_output: bool = typer.Option(False, "--json", help="Print metadata as JSON."),
 ) -> None:
     """Capture one frame and save it as PNG."""
     _capture_one_frame(backend, output, json_output)
-
-
-if __name__ == "__main__":
-    app()

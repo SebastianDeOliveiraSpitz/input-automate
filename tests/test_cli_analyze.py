@@ -132,3 +132,25 @@ class TestArgumentValidation:
     def test_missing_image_file(self, tmp_path: Path) -> None:
         result = runner.invoke(app, ["analyze", str(tmp_path / "nope.png"), "--color", "0,0,0"])
         assert result.exit_code == 1
+
+
+class TestRegion:
+    def test_region_outside_the_image_is_an_error(self, tmp_path: Path) -> None:
+        image = tmp_path / "img.png"
+        _write_image(image, _gradient_image())
+        result = runner.invoke(
+            app, ["analyze", str(image), "--color", "0,0,255", "--region", "90,0,50,10"]
+        )
+        assert result.exit_code == 2
+        assert "outside image" in result.output
+
+    def test_template_search_respects_the_region(self, tmp_path: Path) -> None:
+        image, template = tmp_path / "img.png", tmp_path / "tpl.png"
+        picture = _gradient_image()
+        _write_image(image, picture)
+        _write_image(template, picture[8:32, 58:82])
+        args = ["analyze", str(image), "--template", str(template), "--json", "--region"]
+        found = json.loads(runner.invoke(app, [*args, "50,0,50,80"]).output)
+        assert (found["x"], found["y"]) == (58, 8)
+        missed = json.loads(runner.invoke(app, [*args, "0,0,50,80"]).output)
+        assert missed["score"] < 0.9

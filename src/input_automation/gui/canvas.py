@@ -2143,9 +2143,12 @@ class CanvasWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def run() -> None:
+def run(path: Path | None = None) -> None:
+    """Show the main window, with the project ``path`` opened if given."""
     app = QApplication.instance() or QApplication([])
     win = CanvasWindow()
     win.resize(1000, 700)
     win.show()
+    if path is not None:
+        win._open_path(path)
     app.exec()

@@ -12,14 +12,14 @@ runner = CliRunner()
 class TestCaptureCommand:
     def test_mock_backend_writes_png(self, tmp_path) -> None:
         out = tmp_path / "frame.png"
-        result = runner.invoke(app, ["capture", "--output", str(out)])
+        result = runner.invoke(app, ["capture", "--backend", "mock", "--output", str(out)])
         assert result.exit_code == 0, result.output
         assert out.exists() and out.stat().st_size > 0
 
     def test_json_output_prints_metadata(self, tmp_path) -> None:
         out = tmp_path / "frame.png"
         result = runner.invoke(
-            app, ["capture", "--output", str(out), "--json"]
+            app, ["capture", "--backend", "mock", "--output", str(out), "--json"]
         )
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
@@ -37,6 +37,6 @@ class TestCaptureCommand:
 
     def test_screenshot_alias_still_works(self, tmp_path) -> None:
         out = tmp_path / "frame.png"
-        result = runner.invoke(app, ["screenshot", "--output", str(out)])
+        result = runner.invoke(app, ["screenshot", "--backend", "mock", "--output", str(out)])
         assert result.exit_code == 0, result.output
         assert out.exists()

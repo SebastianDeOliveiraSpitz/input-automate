@@ -1,5 +1,9 @@
 """Tests for the `project` CLI group (R2 stub)."""
 
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -142,10 +146,18 @@ class TestProjectOpen:
 class TestProjectValidate:
     def test_valid_project_passes(self, tmp_path: Path) -> None:
         path = tmp_path / "v.yaml"
-        _save(path)
+        block = Block(id="timer", type="TON", parameters={"PT": 2.0})
+        save_project(Project(name="v", blocks=[block]), path)
         result = runner.invoke(app, ["project", "validate", str(path)])
         assert result.exit_code == 0, result.output
         assert "ok" in result.output.lower()
+
+    def test_project_that_cannot_run_fails(self, tmp_path: Path) -> None:
+        path = tmp_path / "v.yaml"
+        _save(path)  # well-formed, but block type "Input" does not exist
+        result = runner.invoke(app, ["project", "validate", str(path)])
+        assert result.exit_code == 1
+        assert "unknown block type 'Input'" in result.output
 
     def test_invalid_project_fails(self, tmp_path: Path) -> None:
         path = tmp_path / "bad.yaml"
@@ -293,7 +305,7 @@ class TestProjectRun:
         )
         assert result.exit_code == 0, result.output
         assert "ran 1 cycle(s)" in result.output
-        assert created == ["in", "out", "in-close", "out-close"], created
+        assert created == ["in", "out", "out-close", "in-close"], created
 
     def test_run_forever_stops_on_interrupt(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -301,23 +313,43 @@ class TestProjectRun:
         """--forever runs cycles until Ctrl+C, then stops cleanly (exit 0)."""
         path = self._and_project(tmp_path)
 
-        calls: list[int] = []
+        cycles: list[object] = []
+        closed: list[bool] = []
 
-        class FakeExecutor:
-            def __init__(self, graph: object, **kwargs: object) -> None:
-                self.graph = graph
-                self.cycle_time_s = 0.02
+        class InterruptedInput:
+            problems = ["device is gone"]
 
-            def run_once(self) -> float:
-                calls.append(1)
-                raise KeyboardInterrupt()
+            def __call__(self, graph: object) -> None:
+                cycles.append(graph)
+                if len(cycles) == 3:
+                    raise KeyboardInterrupt()
 
-        monkeypatch.setattr("input_automation.cli.ScanExecutor", FakeExecutor)
-        result = runner.invoke(app, ["project", "run", str(path), "--forever"])
+            def close(self) -> None:
+                closed.append(True)
+
+        monkeypatch.setattr("input_automation.cli.EvdevInputProvider", InterruptedInput)
+        result = runner.invoke(app, ["project", "run", str(path), "--forever", "--evdev"])
         assert result.exit_code == 0, result.output
-        assert calls == [1], calls
+        assert closed == [True]
         assert "background scan engine running" in result.output
-        assert "scan engine stopped after 1 cycle(s)" in result.output
+        assert "scan engine stopped after 2 cycle(s)" in result.output
+        assert result.output.count("warning: device is gone") == 1
+
+    def test_sigterm_stops_and_releases_devices(self, tmp_path: Path) -> None:
+        path = self._and_project(tmp_path)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "input_automation", "project", "run", str(path), "-f"],
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+        assert process.stdout is not None
+        assert "running" in process.stdout.readline()
+        time.sleep(0.2)
+        process.terminate()
+        output, _ = process.communicate(timeout=10)
+        assert process.returncode == 0
+        assert "scan engine stopped after" in output
 
     def test_run_forever_rejects_cycles(self, tmp_path: Path) -> None:
         """--forever and --cycles are mutually exclusive."""
