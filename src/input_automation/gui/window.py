@@ -8,6 +8,7 @@ from typing import cast
 
 from PySide6.QtCore import (
     QSettings,
+    QStandardPaths,
     Qt,
     QTimer,
 )
@@ -54,6 +55,7 @@ RUN_CYCLE_MS = 50  # scan cycle period while the canvas is running (20 Hz)
 
 GUI_CONFIG_DIR = Path.home() / ".config" / "input-automate"
 SETTINGS_FILE = GUI_CONFIG_DIR / "gui.ini"
+APPLICATIONS = QStandardPaths.StandardLocation.ApplicationsLocation
 RUN_TOOLTIP = "Start/stop the cyclic scan engine: read inputs, evaluate blocks, write outputs (F5)"
 PROJECT_FILE_FILTER = "Project files (*.yaml *.yml *.json)"
 
@@ -473,8 +475,12 @@ class CanvasWindow(QMainWindow):
 
 def run(path: Path | None = None) -> None:
     """Show the main window, with the project ``path`` opened if given."""
+    # For the window icon and grouping. Must come first: Qt registers the name
+    # with the desktop portal once, when the application is created. The portal
+    # refuses names without a menu entry (installed by system-setup.sh).
+    if QStandardPaths.locate(APPLICATIONS, "input-automation.desktop"):
+        QGuiApplication.setDesktopFileName("input-automation")
     app = QApplication.instance() or QApplication([])
-    QGuiApplication.setDesktopFileName("input-automation")  # window icon and grouping
     win = CanvasWindow()
     win.resize(1000, 700)
     win.show()
