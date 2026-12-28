@@ -57,6 +57,14 @@ def test_mouse_move_single_syn() -> None:
     assert second_event[2] is True  # final SYN
 
 
+@pytest.mark.parametrize("move", [(40, 0), (0, 40), (-3, 4)])
+def test_every_mouse_move_ends_with_syn(move: tuple[int, int]) -> None:
+    backend = RecordingBackend()
+    with VirtualDevice(backend) as device:
+        device.mouse_move(*move)
+    assert backend.events[-1][2] is True
+
+
 def test_mouse_move_zero_deltas() -> None:
     backend = RecordingBackend()
     with VirtualDevice(backend) as device:

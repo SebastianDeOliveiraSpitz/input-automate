@@ -69,6 +69,9 @@ class _FakeDevice:
     def absinfo(self, axis: int) -> int:
         return self._axes.get(axis, 0)
 
+    def read(self) -> list[object]:
+        return []
+
     def close(self) -> None:
         self.closed = True
 
@@ -236,13 +239,13 @@ def test_provider_no_output_blocks() -> None:
 def test_provider_skips_unconfigured_output_blocks(caplog) -> None:
     device = _FakeUinputDevice("out-keyboard", [])
     provider = UinputOutputProvider(open_device_fn=lambda name, specs: device)
-    block = OutputBlock("out1")  # DEVICE/CODE default to ""
+    block = OutputBlock("out1")  # CODE defaults to ""
     block.input("Q").set(True)
     with caplog.at_level(logging.DEBUG, logger="input_automation.io.uinput"):
         _run_once(provider, block)
     assert device.events == []
     assert any(
-        "DEVICE/CODE not configured, skipping" in rec.getMessage()
+        "CODE not configured, skipping" in rec.getMessage()
         for rec in caplog.records
     )
 
@@ -314,3 +317,92 @@ def test_scan_chain_input_not_output() -> None:
     input_device._pressed = set()
     executor.run_once()
     assert output_device.events[-1] == ((ecodes.EV_KEY, ecodes.KEY_Q), 1, True)
+
+
+# -- several blocks, relative axes, teardown ---------------------------------
+
+def _recording() -> tuple[UinputOutputProvider, _FakeUinputDevice]:
+    device = _FakeUinputDevice("out", [])
+
+    def opener(name: str, specs: list[tuple[int, object]]) -> _FakeUinputDevice:
+        device.specs = specs
+        return device
+
+    return UinputOutputProvider(open_device_fn=opener), device
+
+
+def test_two_blocks_on_one_key_are_ored() -> None:
+    provider, device = _recording()
+    first, second = _output_block("out", "KEY_H"), _output_block("out", "KEY_H", "out2")
+    first.input("Q").set(True)
+    for _ in range(4):
+        _run_once(provider, first, second)
+    second.input("Q").set(True)
+    first.input("Q").set(False)
+    _run_once(provider, first, second)
+    second.input("Q").set(False)
+    _run_once(provider, first, second)
+    assert [value for _event, value, _syn in device.events] == [1, 0]
+
+
+def test_relative_axis_moves_every_cycle() -> None:
+    provider, device = _recording()
+    block = _output_block("out", "REL_X")
+    block.input("VALUE").set(5)
+    _run_once(provider, block)
+    assert device.events == []
+    block.input("Q").set(True)
+    _run_once(provider, block)
+    _run_once(provider, block)
+    assert device.events == [((ecodes.EV_REL, ecodes.REL_X), 5, True)] * 2
+
+
+def test_wheel_device_is_a_complete_mouse() -> None:
+    """udev does not classify a device with nothing but a wheel as a mouse."""
+    provider, device = _recording()
+    _run_once(provider, _output_block("out", "REL_WHEEL"))
+    assert {(ecodes.EV_KEY, ecodes.BTN_LEFT), (ecodes.EV_REL, ecodes.REL_X)} <= set(device.specs)
+
+
+def test_close_releases_held_keys() -> None:
+    provider, device = _recording()
+    block = _output_block("out", "KEY_Q")
+    block.input("Q").set(True)
+    _run_once(provider, block)
+    provider.close()
+    assert device.events[-1] == ((ecodes.EV_KEY, ecodes.KEY_Q), 0, True)
+
+
+def test_empty_device_uses_the_default_one() -> None:
+    names: list[str] = []
+
+    def opener(name: str, specs: list[tuple[int, object]]) -> _FakeUinputDevice:
+        names.append(name)
+        return _FakeUinputDevice(name, specs)
+
+    _run_once(UinputOutputProvider(open_device_fn=opener), _output_block("", "KEY_Q"))
+    assert names == ["virtual-keyboard"]
+
+
+def test_open_failure_is_reported_once(caplog) -> None:
+    def boom(name: str, specs: list[tuple[int, object]]) -> _FakeUinputDevice:
+        raise OSError("permission denied")
+
+    provider = UinputOutputProvider(open_device_fn=boom)
+    for _ in range(3):
+        _run_once(provider, _output_block("out", "KEY_Q"))
+    assert provider.problems == ["cannot create out: permission denied"]
+    assert len(caplog.records) == 1
+
+
+def test_logs_do_not_name_the_key(caplog) -> None:
+    provider, _device = _recording()
+    block = _output_block("out", "KEY_Q")
+    block.input("Q").set(True)
+    with caplog.at_level(logging.DEBUG, logger="input_automation"):
+        _run_once(provider, block)
+    assert caplog.records
+    assert not any(
+        "KEY_Q" in rec.getMessage() or str(ecodes.KEY_Q) in rec.getMessage().split("cycle")[0]
+        for rec in caplog.records
+    )

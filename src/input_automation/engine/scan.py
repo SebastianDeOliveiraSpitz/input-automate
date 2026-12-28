@@ -76,6 +76,11 @@ class ScanExecutor:
         """Target period between cycle starts, in seconds."""
         return self._cycle_time_s
 
+    @property
+    def cycle_count(self) -> int:
+        """Number of completed scan cycles."""
+        return self._cycle_count
+
     def run_once(self, dt: float | None = None) -> float:
         """Execute one scan cycle and return its actual duration in seconds.
 

@@ -13,9 +13,13 @@ from typing import Protocol, cast
 
 from evdev import InputDevice, ecodes
 
-__all__ = ["DeviceKind", "DeviceInfo", "list_devices"]
+__all__ = ["DeviceInfo", "DeviceKind", "device_paths", "is_own_device", "list_devices"]
 
 INPUT_DIR = Path("/dev/input")
+
+# Vendor id of the virtual devices we create ("IA"). They are recognized by it
+# and not read back, or a project could trigger itself with the keys it sends.
+OWN_VENDOR_ID = 0x4941
 
 
 class DeviceKind:
@@ -54,30 +58,10 @@ class DeviceLike(Protocol):
 
     def capabilities(self, verbose: bool = False) -> dict[int, list[int]]: ...
 
+    def close(self) -> None: ...
 
-GamepadButtons = frozenset[int]
 
-
-def _gamepad_buttons() -> GamepadButtons:
-    # evdev.ecodes is flat: BTN_SOUTH etc. live directly on the module
-    names = (
-        "BTN_SOUTH",
-        "BTN_EAST",
-        "BTN_C",
-        "BTN_NORTH",
-        "BTN_WEST",
-        "BTN_Z",
-        "BTN_TL",
-        "BTN_TR",
-        "BTN_TL2",
-        "BTN_TR2",
-        "BTN_SELECT",
-        "BTN_START",
-        "BTN_MODE",
-        "BTN_THUMBL",
-        "BTN_THUMBR",
-    )
-    return frozenset(getattr(ecodes, name) for name in names if hasattr(ecodes, name))
+_GAMEPAD_BUTTONS = frozenset(range(ecodes.BTN_SOUTH, ecodes.BTN_THUMBR + 1))
 
 
 def classify_device(caps: dict[int, list[int]]) -> frozenset[str]:
@@ -87,15 +71,15 @@ def classify_device(caps: dict[int, list[int]]) -> frozenset[str]:
     has_abs = ecodes.EV_ABS in caps
     kinds: set[str] = set()
 
-    letters = {c for c in keys if 0x01 <= c <= 0xFF}  # KEY_ESC..KEY_MICMUTE band
-    if letters:
+    # Power buttons, headsets and mice also have some KEY_* codes.
+    if ecodes.KEY_A in keys:
         kinds.add(DeviceKind.KEYBOARD)
     mouse_buttons = {ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE}
     if has_rel and keys & mouse_buttons:
         kinds.add(DeviceKind.MOUSE)
     if has_abs and ecodes.BTN_TOUCH in keys:
         kinds.add(DeviceKind.TOUCHPAD)
-    if keys & _gamepad_buttons():
+    if keys & _GAMEPAD_BUTTONS:
         kinds.add(DeviceKind.GAMEPAD)
     if not kinds:
         kinds.add(DeviceKind.OTHER)
@@ -122,23 +106,41 @@ DeviceOpener = Callable[[Path], DeviceLike]
 ErrorCallback = Callable[[Path, Exception], None]
 
 
+def device_paths(directory: Path = INPUT_DIR) -> list[Path]:
+    """Event device nodes in numeric order (event2 before event10)."""
+    return sorted(directory.glob("event*"), key=lambda path: (len(path.name), path.name))
+
+
+def is_own_device(device: object) -> bool:
+    """Whether ``device`` is one of the virtual devices this program created."""
+    return getattr(getattr(device, "info", None), "vendor", None) == OWN_VENDOR_ID
+
+
 def list_devices(
     directory: Path = INPUT_DIR,
     open_device_fn: DeviceOpener | None = None,
     on_error: ErrorCallback | None = None,
 ) -> list[DeviceInfo]:
-    """List all evdev devices in ``directory``, skipping unreadable ones.
+    """List the evdev devices in ``directory``, without unreadable ones and our own.
 
     ``on_error`` (if given) is called for every path that could not be opened,
     e.g. to warn about missing ``input`` group permissions.
     """
     opener = open_device_fn if open_device_fn is not None else open_device
     infos: list[DeviceInfo] = []
-    for path in sorted(directory.glob("event*")):
+    for path in device_paths(directory):
         try:
             device = opener(path)
-            infos.append(device_info(path, device))
-        except (OSError, PermissionError) as exc:
+        except OSError as exc:
             if on_error is not None:
                 on_error(path, exc)
+            continue
+        try:
+            if not is_own_device(device):
+                infos.append(device_info(path, device))
+        except OSError as exc:  # unplugged while we were looking at it
+            if on_error is not None:
+                on_error(path, exc)
+        finally:
+            device.close()
     return infos

@@ -354,3 +354,18 @@ def test_provider_percent_unit_out_of_bounds_safe() -> None:
     _run_once(provider, block)
     assert block.output("VALUE").value == 0.0
     assert block.output("Q").value is False
+
+
+@pytest.mark.parametrize("size", [63, 64, 65, 101])
+def test_percent_regions_touching_the_edge_fit_any_frame(size: int) -> None:
+    image = np.full((size, size, 3), 255, dtype=np.uint8)
+    provider = CaptureInputProvider(backend=MockCaptureBackend(lambda _t: image))
+    for start in range(1, 100, 7):
+        block = default_registry.create("CAPTURE", "c")
+        block.input("REGION").set(f"{start},{start},{100 - start},{100 - start}")
+        block.input("UNIT").set("percent")
+        block.input("MODE").set("threshold")
+        graph = WireGraph()
+        graph.add_block(block)
+        provider(graph)
+        assert block.output("VALUE").value == 1.0

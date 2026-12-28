@@ -18,9 +18,9 @@ privileges. The capture side already ships
 
 from __future__ import annotations
 
-from evdev import ecodes
+from typing import Any
 
-from input_automation.io.evdev import DeviceState, EvdevInputProvider
+from input_automation.io.evdev import EvdevInputProvider
 from input_automation.io.uinput import UinputOutputProvider
 
 __all__ = ["MockEvdevInputProvider", "MockUinputOutputProvider"]
@@ -44,7 +44,8 @@ class _AxisValue:
 class _MockDeviceReader:
     """evdev-like device surface backed by :class:`_MockDeviceState`."""
 
-    def __init__(self, state: _MockDeviceState) -> None:
+    def __init__(self, name: str, state: _MockDeviceState) -> None:
+        self.name = name
         self._state = state
 
     def active_keys(self) -> set[int]:
@@ -53,14 +54,8 @@ class _MockDeviceReader:
     def absinfo(self, axis: int) -> _AxisValue:
         return _AxisValue(self._state.axes.get(axis, 0))
 
-    def capabilities(self, verbose: bool = False) -> dict[int, list[int]]:
-        del verbose
-        caps: dict[int, list[int]] = {}
-        if self._state.pressed:
-            caps[ecodes.EV_KEY] = sorted(self._state.pressed)
-        if self._state.axes:
-            caps[ecodes.EV_ABS] = sorted(self._state.axes)
-        return caps
+    def read(self) -> list[Any]:
+        return []
 
     def close(self) -> None:
         return None
@@ -76,23 +71,13 @@ class MockEvdevInputProvider(EvdevInputProvider):
 
     def __init__(self) -> None:
         self._states: dict[str, _MockDeviceState] = {}
-        super().__init__(open_device_fn=self._open_mock)
+        super().__init__(open_device_fn=self._open_mock, rescan_s=0.0)
+
+    def _paths(self) -> list[str]:
+        return list(self._states)
 
     def _open_mock(self, path: str) -> _MockDeviceReader:
-        state = self._states.setdefault(path, _MockDeviceState())
-        return _MockDeviceReader(state)
-
-    def _device_state(self, path: str) -> DeviceState | None:
-        """Build fresh state every cycle so presses/releases apply immediately."""
-        state = self._states.get(path)
-        if state is None:
-            return None
-        device = self._open_mock(path)
-        return DeviceState(
-            device=device,
-            key_codes=frozenset(state.pressed),
-            abs_codes=frozenset(state.axes),
-        )
+        return _MockDeviceReader(path, self._state(path))
 
     def press(self, device_path: str, code: int) -> None:
         """Simulate ``code`` going down on ``device_path``."""
@@ -109,6 +94,7 @@ class MockEvdevInputProvider(EvdevInputProvider):
     def clear(self) -> None:
         """Drop all simulated device state."""
         self._states.clear()
+        self.close()
 
     def _state(self, device_path: str) -> _MockDeviceState:
         return self._states.setdefault(device_path, _MockDeviceState())

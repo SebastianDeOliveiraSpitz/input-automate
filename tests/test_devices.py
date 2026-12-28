@@ -14,6 +14,10 @@ class FakeDevice:
         self.name = name
         self.phys = phys
         self._caps = caps
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
     def capabilities(self, verbose: bool = False) -> dict[int, list[int]]:
         return self._caps
@@ -56,6 +60,10 @@ class TestClassify:
     def test_touchpad(self) -> None:
         assert classify_device(_touchpad()) == frozenset({"touchpad"})
 
+    def test_power_button_is_no_keyboard(self) -> None:
+        caps = _caps(ecodes.EV_KEY, keys=[ecodes.KEY_POWER])
+        assert classify_device(caps) == frozenset({"other"})
+
     def test_unknown_is_other(self) -> None:
         keys = [ecodes.BTN_TRIGGER_HAPPY1]
         assert classify_device(_caps(ecodes.EV_KEY, keys=keys)) == frozenset({"other"})
@@ -95,3 +103,13 @@ class TestListDevices:
             "phys": "usb-1",
             "kinds": ["gamepad"],
         }
+
+    def test_devices_are_closed_again(self, tmp_path: Path) -> None:
+        device = FakeDevice("kb", "", _keyboard())
+        list_devices(self._fake_dir(tmp_path, "event0"), open_device_fn=lambda p: device)
+        assert device.closed
+
+    def test_numeric_order(self, tmp_path: Path) -> None:
+        d = self._fake_dir(tmp_path, "event10", "event2", "event1")
+        devices = list_devices(d, open_device_fn=lambda p: FakeDevice("kb", "", _keyboard()))
+        assert [Path(dev.path).name for dev in devices] == ["event1", "event2", "event10"]

@@ -9,7 +9,8 @@ from input_automation.capture.base import Frame
 from input_automation.capture.screencast import (
     CaptureError,
     ScreencastBackend,
-    mutter_screencast_session,
+    ScreencastSession,
+    mutter_session,
 )
 
 
@@ -55,14 +56,10 @@ class TestScreencastBackend:
         image = np.zeros((16, 32, 3), dtype=np.uint8)
         factory, sources = _fake_pipeline([image, image])
         backend = ScreencastBackend(
-            session_factory=lambda: 42, pipeline_factory=factory
+            session_factory=lambda: ScreencastSession(42), pipeline_factory=factory
         )
         with backend as cap:
-            frames: list[Frame] = []
-            for frame in cap.frames():
-                frames.append(frame)
-                if len(frames) == 2:
-                    break
+            frames = [cap.read(), cap.read()]
 
         assert len(sources) == 1
         assert sources[0].node_id == 42
@@ -73,7 +70,7 @@ class TestScreencastBackend:
         image = np.full((8, 8, 3), 9, dtype=np.uint8)
         factory, sources = _fake_pipeline([image])
         backend = ScreencastBackend(
-            session_factory=lambda: 7, pipeline_factory=factory
+            session_factory=lambda: ScreencastSession(7), pipeline_factory=factory
         )
         frame = backend.grab(timeout=2.0)
 
@@ -82,14 +79,16 @@ class TestScreencastBackend:
 
     def test_not_started_raises(self) -> None:
         factory, _ = _fake_pipeline([])
-        backend = ScreencastBackend(session_factory=lambda: 1, pipeline_factory=factory)
+        backend = ScreencastBackend(
+            session_factory=lambda: ScreencastSession(1), pipeline_factory=factory
+        )
         with pytest.raises(RuntimeError, match="not started"):
-            list(backend.frames())
+            backend.read()
 
     def test_double_start_raises(self) -> None:
         factory, _ = _fake_pipeline([])
         backend = ScreencastBackend(
-            session_factory=lambda: 1, pipeline_factory=factory
+            session_factory=lambda: ScreencastSession(1), pipeline_factory=factory
         )
         backend.start()
         try:
@@ -99,13 +98,31 @@ class TestScreencastBackend:
             backend.stop()
 
     def test_session_failure_raises_capture_error(self) -> None:
-        def fail() -> int:
+        def fail() -> ScreencastSession:
             raise CaptureError("no session bus")
 
         factory, _ = _fake_pipeline([])
         backend = ScreencastBackend(session_factory=fail, pipeline_factory=factory)
         with pytest.raises(CaptureError, match="no session bus"):
             backend.grab(timeout=1.0)
+
+
+def test_compositor_session_is_always_closed() -> None:
+    """Otherwise GNOME keeps showing the screen sharing indicator."""
+    closed: list[str] = []
+
+    class BrokenSource(FakeFrameSource):
+        def start(self) -> None:
+            raise CaptureError("pipeline broken")
+
+    session = ScreencastSession(1, lambda: closed.append("closed"))
+    factory, _ = _fake_pipeline([np.zeros((8, 8, 3), dtype=np.uint8)])
+    ScreencastBackend(session_factory=lambda: session, pipeline_factory=factory).grab()
+    assert closed == ["closed"]
+    broken: Any = lambda node_id: BrokenSource(node_id, [])  # noqa: E731
+    with pytest.raises(CaptureError, match="pipeline broken"):
+        ScreencastBackend(session_factory=lambda: session, pipeline_factory=broken).start()
+    assert closed == ["closed", "closed"]
 
 
 def test_mutter_session_error_is_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,33 +134,4 @@ def test_mutter_session_error_is_wrapped(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(sc, "_session_bus", lambda: FailingBus())
     with pytest.raises(CaptureError, match="CreateSession failed"):
-        mutter_screencast_session()
-
-
-def test_run_isolated_propagates_worker_error() -> None:
-    import input_automation.capture.screencast as sc
-
-    result: dict[str, Any] = {}
-
-    def run() -> None:
-        result["error"] = CaptureError("worker blew up")
-
-    with pytest.raises(CaptureError, match="worker blew up"):
-        sc._run_isolated(run, result)
-
-
-def test_run_isolated_worker_hang_raises_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import time as time_mod
-
-    import input_automation.capture.screencast as sc
-
-    monkeypatch.setattr(sc, "PORTAL_TIMEOUT_MS", 200)
-    result: dict[str, Any] = {}
-
-    def run() -> None:
-        time_mod.sleep(2)  # worker never stores a node
-
-    with pytest.raises(CaptureError, match="did not deliver a node id"):
-        sc._run_isolated(run, result)
+        mutter_session()

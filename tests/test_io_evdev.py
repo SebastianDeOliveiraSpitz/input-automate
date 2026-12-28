@@ -6,8 +6,13 @@ test uses an evdev-like fake — no real /dev/input device required (T7).
 
 from __future__ import annotations
 
+import errno
+from pathlib import Path
+from types import SimpleNamespace
+
 from evdev import ecodes
 
+from input_automation.devices.discovery import OWN_VENDOR_ID
 from input_automation.engine import (
     Block,
     Pin,
@@ -45,6 +50,8 @@ class _FakeDevice:
         self._axes = dict(axes or {})
         self.closed = False
         self.fail_open = fail_open
+        self.queued: list[tuple[int, int, int]] = []
+        self.unplugged = False
 
     def capabilities(self, verbose: bool = False) -> dict[int, list[int]]:
         caps: dict[int, list[int]] = {ecodes.EV_KEY: sorted(self._pressed)}
@@ -57,6 +64,14 @@ class _FakeDevice:
 
     def absinfo(self, axis: int) -> _AbsInfo:
         return _AbsInfo(self._axes.get(axis, 0))
+
+    def read(self) -> list[SimpleNamespace]:
+        if self.unplugged:
+            raise OSError(errno.ENODEV, "No such device")
+        if not self.queued:
+            raise BlockingIOError
+        events, self.queued = self.queued, []
+        return [SimpleNamespace(type=t, code=c, value=v) for t, c, v in events]
 
     def close(self) -> None:
         self.closed = True
@@ -236,3 +251,127 @@ class TestCodeNames:
         assert resolve_evdev_code("") is None
         assert resolve_evdev_code("NOT_A_CODE") is None
         assert resolve_evdev_code(42) is None
+
+
+# -- provider: events between cycles, device lookup, unplugging ------------
+
+
+class _Bench:
+    """A fake /dev/input directory."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.devices: dict[str, _FakeDevice] = {}
+        self.opened: list[str] = []
+
+    def plug(self, number: int, device: _FakeDevice) -> str:
+        path = self.directory / f"event{number}"
+        path.touch()
+        self.devices[str(path)] = device
+        return str(path)
+
+    def open(self, path: str) -> _FakeDevice:
+        self.opened.append(path)
+        if path not in self.devices:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return self.devices[path]
+
+    def provider(self) -> EvdevInputProvider:
+        return EvdevInputProvider(
+            open_device_fn=self.open, directory=self.directory, rescan_s=0.0
+        )
+
+
+def test_tap_shorter_than_a_cycle_is_seen_once(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    device = _FakeDevice("Keyboard")
+    block = _input_block(bench.plug(1, device), "KEY_Q")
+    provider = bench.provider()
+    device.queued = [(ecodes.EV_KEY, ecodes.KEY_Q, 1), (ecodes.EV_KEY, ecodes.KEY_Q, 0)]
+    _run_once(provider, in1=block)
+    assert block.output("Q").value is True
+    _run_once(provider, in1=block)
+    assert block.output("Q").value is False
+
+
+def test_relative_movement_is_summed_per_cycle(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    device = _FakeDevice("Mouse")
+    block = _input_block(bench.plug(1, device), "REL_WHEEL")
+    provider = bench.provider()
+    device.queued = [(ecodes.EV_REL, ecodes.REL_WHEEL, -1)] * 3
+    _run_once(provider, in1=block)
+    assert (block.output("Q").value, block.output("VALUE").value) == (True, -3)
+    _run_once(provider, in1=block)
+    assert (block.output("Q").value, block.output("VALUE").value) == (False, 0)
+
+
+def test_key_is_not_confused_with_axis_of_the_same_number(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    device = _FakeDevice("Gamepad", axes={ecodes.KEY_Q: 128})  # ABS_HAT0X == KEY_Q == 16
+    block = _input_block(bench.plug(1, device), "KEY_Q")
+    _run_once(bench.provider(), in1=block)
+    assert block.output("Q").value is False
+
+
+def test_device_by_name_and_any_device(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    bench.plug(1, _FakeDevice("Keyboard A"))
+    bench.plug(2, _FakeDevice("Keyboard B", pressed=frozenset({ecodes.KEY_Q})))
+    blocks = {
+        "a": _input_block("Keyboard A", "KEY_Q", "a"),
+        "b": _input_block("Keyboard B", "KEY_Q", "b"),
+        "any": _input_block("", "KEY_Q", "any"),
+        "gone": _input_block("Keyboard C", "KEY_Q", "gone"),
+    }
+    provider = bench.provider()
+    _run_once(provider, **blocks)
+    assert {name: block.output("Q").value for name, block in blocks.items()} == {
+        "a": False,
+        "b": True,
+        "any": True,
+        "gone": False,
+    }
+    assert provider.problems == ["input device not found: Keyboard C"]
+
+
+def test_own_virtual_device_only_counts_when_asked_for(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    own = _FakeDevice("virtual-keyboard", pressed=frozenset({ecodes.KEY_Q}))
+    own.info = SimpleNamespace(vendor=OWN_VENDOR_ID)
+    path = bench.plug(1, own)
+    block = _input_block("", "KEY_Q")
+    _run_once(bench.provider(), in1=block)
+    assert block.output("Q").value is False
+    explicit = _input_block(path, "KEY_Q")
+    anywhere = _input_block("", "KEY_Q", "in2")
+    _run_once(bench.provider(), in1=explicit, in2=anywhere)
+    assert explicit.output("Q").value is True
+    assert anywhere.output("Q").value is False
+
+
+def test_unplugging_releases_the_key_and_replugging_works(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    device = _FakeDevice("Keyboard", pressed=frozenset({ecodes.KEY_Q}))
+    path = bench.plug(1, device)
+    block = _input_block("Keyboard", "KEY_Q")
+    provider = bench.provider()
+    _run_once(provider, in1=block)
+    device.unplugged = True
+    Path(path).unlink()
+    _run_once(provider, in1=block)
+    assert block.output("Q").value is False
+    assert device.closed
+    bench.plug(2, _FakeDevice("Keyboard", pressed=frozenset({ecodes.KEY_Q})))
+    _run_once(provider, in1=block)
+    assert block.output("Q").value is True
+
+
+def test_unreadable_device_is_not_retried_every_cycle(tmp_path) -> None:
+    bench = _Bench(tmp_path)
+    (tmp_path / "event1").touch()
+    provider = EvdevInputProvider(open_device_fn=bench.open, directory=tmp_path)
+    for _ in range(5):
+        _run_once(provider, in1=_input_block("", "KEY_Q"))
+    assert len(bench.opened) == 1
+    assert "Permission denied" in provider.problems[0]

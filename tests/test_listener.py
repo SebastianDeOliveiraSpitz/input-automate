@@ -1,62 +1,55 @@
 """Tests for the device listener with fake evdev devices (headless)."""
 
-import threading
-from collections.abc import Iterator
+import os
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from evdev import ecodes
 from typer.testing import CliRunner
 
 import input_automation.cli as cli_module
+from input_automation.devices.discovery import OWN_VENDOR_ID
 from input_automation.devices.listener import DeviceListener, InputEvent
 
 
 class FakeDevice:
-    """Fake evdev device that yields a fixed event list."""
+    """Behaves like evdev.InputDevice; a pipe makes it selectable."""
 
     def __init__(self, events: list[tuple[int, int, int]], name: str = "fake") -> None:
         self.name = name
-        self._events = events
-        self._closed = False
-
-    def read_loop(self) -> Iterator[tuple[int, int, int]]:
-        for event in self._events:
-            if self._closed:
-                return
-            yield event
-
-    def close(self) -> None:
-        self._closed = True
-
-
-class BlockingFakeDevice:
-    """Fake device whose read_loop blocks until close() is called."""
-
-    def __init__(self, name: str = "blocking") -> None:
-        self.name = name
-        self._close_evt = threading.Event()
         self.closed = False
+        self.unplugged = False
+        self._events = events
+        self._r, self._w = os.pipe()
+        self.wake()
 
-    def read_loop(self) -> Iterator[tuple[int, int, int]]:
-        yield (ecodes.EV_KEY, ecodes.KEY_A, 1)
-        self._close_evt.wait(timeout=5)
+    def wake(self) -> None:
+        os.write(self._w, b"x")
+
+    def fileno(self) -> int:
+        return self._r
+
+    def read(self) -> list[SimpleNamespace]:
+        os.read(self._r, 1)
+        if self.unplugged:
+            raise OSError(19, "No such device")
+        events, self._events = self._events, []
+        return [
+            SimpleNamespace(type=t, code=c, value=v, timestamp=lambda: 1.0) for t, c, v in events
+        ]
 
     def close(self) -> None:
         self.closed = True
-        self._close_evt.set()
 
 
-class FakeFullDevice(FakeDevice):
-    """Fake device satisfying both discovery (capabilities) and the listener."""
-
-    def __init__(self, events: list[tuple[int, int, int]]) -> None:
-        super().__init__(events)
-        self.phys = "fake-phys"
-
-    def capabilities(self) -> dict[int, list[int]]:
-        # ecodes.keys maps int code -> name; its keys are the KEY_* codes
-        return {ecodes.EV_KEY: [k for k in ecodes.keys if isinstance(k, int)]}
+def _eventually(check: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 3
+    while not check():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.005)
 
 
 def _opener_for(devices: dict[str, object]) -> "object":
@@ -149,16 +142,16 @@ def test_callback_receives_events(tmp_path: Path) -> None:
         callback=received.append,
         open_device_fn=_opener_for({path: device}),  # type: ignore[arg-type]
     ):
-        pass
+        _eventually(lambda: bool(received))
 
     assert len(received) == 1
     assert received[0].code_name == "KEY_B"
     assert received[0].action == "press"
 
 
-def test_stop_terminates_blocked_reader(tmp_path: Path) -> None:
+def test_stop_closes_devices_and_ends_iteration(tmp_path: Path) -> None:
     path = str(tmp_path / "event0")
-    device = BlockingFakeDevice()
+    device = FakeDevice([(ecodes.EV_KEY, ecodes.KEY_A, 1)])
     listener = DeviceListener(
         [path], open_device_fn=_opener_for({path: device})  # type: ignore[arg-type]
     )
@@ -168,25 +161,88 @@ def test_stop_terminates_blocked_reader(tmp_path: Path) -> None:
 
     assert events[0].action == "press"
     assert device.closed is True
-    # queue is drained: iteration ends via the None sentinel
     assert list(listener) == []
 
 
-def test_default_paths_from_discovery(tmp_path: Path) -> None:
-    event_path = tmp_path / "event0"
-    event_path.touch()  # discovery globs the filesystem — the file must exist
-    device = FakeFullDevice([(ecodes.EV_KEY, ecodes.KEY_C, 1)])
-    devices = {str(event_path): device}
-
+def test_all_devices_in_the_directory_except_our_own(tmp_path: Path) -> None:
+    keyboard = FakeDevice([(ecodes.EV_KEY, ecodes.KEY_C, 1)])
+    own = FakeDevice([(ecodes.EV_KEY, ecodes.KEY_D, 1)])
+    own.info = SimpleNamespace(vendor=OWN_VENDOR_ID)  # type: ignore[attr-defined]
+    devices = {str(tmp_path / "event0"): own, str(tmp_path / "event1"): keyboard}
+    for path in devices:
+        Path(path).touch()
     with DeviceListener(
         open_device_fn=_opener_for(devices),  # type: ignore[arg-type]
         directory=tmp_path,
     ) as listener:
         events = _collect(listener, 1)
 
-    assert len(events) == 1
-    assert events[0].path == str(event_path)
-    assert events[0].code_name == "KEY_C"
+    assert [event.code_name for event in events] == ["KEY_C"]
+    assert own.closed
+
+
+def test_names_with_aliases_are_plain_strings(tmp_path: Path) -> None:
+    path = str(tmp_path / "event0")
+    codes = (ecodes.BTN_LEFT, ecodes.KEY_MUTE, ecodes.BTN_SOUTH)
+    device = FakeDevice([(ecodes.EV_KEY, code, 1) for code in codes])
+    with DeviceListener(
+        [path], open_device_fn=_opener_for({path: device})  # type: ignore[arg-type]
+    ) as listener:
+        events = _collect(listener, 3)
+    assert [event.code_name for event in events] == ["BTN_LEFT", "KEY_MUTE", "BTN_SOUTH"]
+
+
+def test_can_be_stopped_from_its_callback(tmp_path: Path) -> None:
+    path = str(tmp_path / "event0")
+    device = FakeDevice([(ecodes.EV_KEY, ecodes.KEY_A, 1), (ecodes.EV_KEY, ecodes.KEY_B, 1)])
+    seen: list[str] = []
+
+    def on_event(event: InputEvent) -> None:
+        seen.append(event.code_name)
+        listener.stop()
+
+    listener = DeviceListener(
+        [path],
+        callback=on_event,
+        open_device_fn=_opener_for({path: device}),  # type: ignore[arg-type]
+    )
+    listener.start()
+    _eventually(lambda: device.closed)
+    assert seen == ["KEY_A"]
+
+
+def test_hotplug_and_unplug(tmp_path: Path) -> None:
+    devices: dict[str, object] = {}
+    with DeviceListener(
+        open_device_fn=_opener_for(devices),  # type: ignore[arg-type]
+        directory=tmp_path,
+        rescan_s=0.02,
+    ) as listener:
+        first = FakeDevice([(ecodes.EV_KEY, ecodes.KEY_A, 1)])
+        devices[str(tmp_path / "event0")] = first
+        (tmp_path / "event0").touch()
+        assert _collect(listener, 1)[0].code_name == "KEY_A"
+        (tmp_path / "event0").unlink()
+        first.unplugged = True
+        first.wake()
+        _eventually(lambda: first.closed)
+
+
+def test_unreadable_device_is_reported_once(tmp_path: Path) -> None:
+    (tmp_path / "event0").touch()
+    errors: list[str] = []
+
+    def denied(path: Path) -> object:
+        raise PermissionError(13, "Permission denied")
+
+    with DeviceListener(
+        open_device_fn=denied,  # type: ignore[arg-type]
+        directory=tmp_path,
+        on_error=lambda path, _exc: errors.append(path.name),
+        rescan_s=0.01,
+    ):
+        time.sleep(0.05)
+    assert errors == ["event0"]
 
 
 def test_describe_format(tmp_path: Path) -> None:

@@ -31,35 +31,17 @@ class TestBarPattern:
 
 
 class TestMockBackend:
-    def test_frames_yield_until_stop(self) -> None:
+    def test_read_delivers_frames_in_order(self) -> None:
         capture = MockCaptureBackend(fps=1000.0)
         capture.start()
-        frames: list[Frame] = []
-        for frame in capture.frames():
-            frames.append(frame)
-            if len(frames) == 3:
-                capture.stop()
-                break
-
-        assert len(frames) == 3
+        frames = [capture.read() for _ in range(3)]
+        capture.stop()
         assert frames[0].ts <= frames[1].ts <= frames[2].ts
         assert capture.frame_count == 3
 
-    def test_stop_ends_generator(self) -> None:
-        capture = MockCaptureBackend(fps=10_000.0)
-        capture.start()
-        gen = capture.frames()
-        next(gen)
-        capture.stop()
-        remaining = 0
-        for _ in gen:
-            remaining += 1
-        assert remaining <= 2  # current + at most one buffered frame
-
     def test_not_started_raises(self) -> None:
-        capture = MockCaptureBackend()
         with pytest.raises(RuntimeError, match="not started"):
-            list(capture.frames())
+            MockCaptureBackend().read()
 
     def test_double_start_raises(self) -> None:
         capture = MockCaptureBackend()
@@ -92,7 +74,7 @@ class TestFrame:
 def test_screenshot_cli(tmp_path: Path) -> None:
     out = tmp_path / "shot.png"
     result = CliRunner().invoke(
-        cli_module.app, ["screenshot", "--output", str(out)]
+        cli_module.app, ["screenshot", "--backend", "mock", "--output", str(out)]
     )
     assert result.exit_code == 0
     assert "saved" in result.output

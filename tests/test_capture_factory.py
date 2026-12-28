@@ -27,7 +27,7 @@ class TestBackendFactory:
 
         backend = create_backend("mutter")
         assert isinstance(backend, ScreencastBackend)
-        assert not backend._running
+        assert backend._session is None
 
     def test_portal_backend(self) -> None:
         from input_automation.capture.screencast import ScreencastBackend
@@ -57,7 +57,7 @@ class _ScriptedBackend:
 
 
 class TestGrabFirstFrame:
-    def test_mutter_failure_falls_back_to_mock(
+    def test_mutter_failure_falls_back_to_portal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import input_automation.capture.factory as factory
@@ -75,10 +75,10 @@ class TestGrabFirstFrame:
 
         monkeypatch.setattr(factory, "create_backend", fake_create_backend)
         frame = factory.grab_first_frame()
-        assert calls == ["mutter", "mock"]
+        assert calls == ["mutter", "portal"]
         assert frame.image.shape == (64, 64, 3)
 
-    def test_mutter_success_skips_mock(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_mutter_success_skips_portal(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import input_automation.capture.factory as factory
 
         calls: list[str] = []
@@ -102,6 +102,6 @@ class TestGrabFirstFrame:
 
         monkeypatch.setattr(factory, "create_backend", fake_create_backend)
         with pytest.raises(
-            CaptureError, match="no capture backend produced a frame"
+            CaptureError, match="mutter down.*portal down"
         ):
             factory.grab_first_frame()

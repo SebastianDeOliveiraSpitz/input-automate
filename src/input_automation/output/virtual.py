@@ -11,18 +11,23 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, cast
 
 from evdev import ecodes
 
+from input_automation.devices.discovery import OWN_VENDOR_ID
+from input_automation.devices.keys import name_for
+
 logger = logging.getLogger(__name__)
 
-__all__ = ["VirtualDevice", "uinput_available"]
+__all__ = ["VirtualDevice", "create_uinput_device", "uinput_available"]
 
 UINPUT_PATH = Path("/dev/uinput")
 UINPUT_MODULE_NAME = "input-automation-virtual"
+
+SETTLE_S = 0.5
 
 ButtonType = str  # "left" | "right" | "middle"
 
@@ -47,15 +52,9 @@ class RecordingBackend:
         self.events.append((event, value, syn))
 
     def describe(self) -> str:
-        names = cast(dict[int, dict[int, str]], ecodes.bytype)
-        parts = []
-        for (etype, code), value, _syn in self.events:
-            code_name = names.get(etype, {}).get(code, f"code{code}")
-            parts.append(f"{code_name}={value}")
-        return " ".join(parts)
-
-
-BackendFactory = Callable[[list[tuple[int, int]], str], UinputBackend]
+        return " ".join(
+            f"{name_for(etype, code)}={value}" for (etype, code), value, _syn in self.events
+        )
 
 
 def _default_event_specs() -> list[tuple[int, int]]:
@@ -75,10 +74,18 @@ def _default_event_specs() -> list[tuple[int, int]]:
     return specs
 
 
-def _real_factory(event_specs: list[tuple[int, int]], name: str) -> UinputBackend:
+def create_uinput_device(specs: Sequence[tuple[int, ...]], name: str) -> UinputBackend:
+    """Create a real uinput device that is recognizable as ours.
+
+    The desktop needs a moment to pick a new device up and silently ignores
+    what is sent before that; callers have to allow for :data:`SETTLE_S`.
+    """
     import uinput as uinput_module
 
-    return cast(UinputBackend, uinput_module.Device(event_specs, name=name))
+    device = uinput_module.Device(
+        specs, name=name, bustype=ecodes.BUS_VIRTUAL, vendor=OWN_VENDOR_ID
+    )
+    return cast(UinputBackend, device)
 
 
 def uinput_available() -> tuple[bool, str]:
@@ -104,9 +111,10 @@ class VirtualDevice:
         *,
         name: str = UINPUT_MODULE_NAME,
     ) -> None:
-        self._backend = backend if backend is not None else _real_factory(
-            _default_event_specs(), name
-        )
+        if backend is None:
+            backend = create_uinput_device(_default_event_specs(), name)
+            time.sleep(SETTLE_S)
+        self._backend = backend
         self._closed = False
 
     # -- context manager ----------------------------------------------------
@@ -150,7 +158,8 @@ class VirtualDevice:
         """Move the cursor by a relative offset."""
         self._check_closed()
         if dx:
-            self._backend.emit((ecodes.EV_REL, ecodes.REL_X), dx, syn=False)
+            # Without a final SYN the movement would stay queued.
+            self._backend.emit((ecodes.EV_REL, ecodes.REL_X), dx, syn=not dy)
         if dy:
             self._backend.emit((ecodes.EV_REL, ecodes.REL_Y), dy)
 
@@ -162,6 +171,7 @@ class VirtualDevice:
         }
         if button not in codes:
             raise ValueError(f"unknown mouse button {button!r}")
+        self._check_closed()
         code = codes[button]
         for _ in range(times):
             self._backend.emit((ecodes.EV_KEY, code), 1)

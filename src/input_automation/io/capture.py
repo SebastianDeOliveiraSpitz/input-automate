@@ -1,19 +1,15 @@
-"""Capture input provider: measure screen regions into ``CAPTURE`` blocks (T9).
+"""Capture input provider: measure screen regions into capture blocks (T9).
 
 Pass an instance as ``read_inputs`` to
-:class:`input_automation.engine.ScanExecutor`; each cycle it grabs one screen
-frame and measures every ``CAPTURE`` block's region (color fraction or mean
-intensity), writing the block's ``VALUE``/``Q`` output pins. One frame is
-shared by all capture blocks in a cycle.
+:class:`input_automation.engine.ScanExecutor`; each cycle it measures the
+latest screen frame for every ``CAPTURE``, ``PIXEL_COLOR`` and
+``REGION_COMPARE`` block. One frame is shared by all of them.
 
-The backend is injectable, so tests run against
-:class:`input_automation.capture.mock.MockCaptureBackend` with synthetic
-frames -- no display, PipeWire, or mutter session needed. ``backend`` defaults
-to the mock backend, so a bare :class:`ScanExecutor` works headless; pass a
-real backend (e.g.
-:class:`input_automation.capture.screencast.ScreencastBackend`) for live
-screen capture. A backend failure or a malformed region/color spec yields
-``VALUE=0.0, Q=False`` with a debug log line and never aborts a scan cycle.
+The backend is injectable, so tests run with synthetic frames. By default it is
+:class:`input_automation.capture.live.LiveCapture`, which records the screen in
+the background and only starts when a graph has a block that needs it. A
+backend failure or a malformed region/color spec yields ``VALUE=0, Q=False``
+and never aborts a scan cycle.
 """
 
 from __future__ import annotations
@@ -21,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+from functools import lru_cache
 from itertools import chain
 from typing import Protocol
 
@@ -28,7 +25,7 @@ import cv2
 import numpy as np
 
 from input_automation.capture.base import Frame
-from input_automation.capture.mock import MockCaptureBackend
+from input_automation.capture.live import LiveCapture
 from input_automation.engine.block import Block
 from input_automation.engine.wires import WireGraph
 from input_automation.vision.primitives import (
@@ -79,6 +76,19 @@ def _parse_color(spec: str) -> tuple[int, int, int] | None:
     return b, g, r
 
 
+def _color_bounds(block: Block) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
+    """Inclusive BGR range of ``COLOR`` +/- ``TOLERANCE``; ``None`` when malformed."""
+    color = _parse_color(str(block.input("COLOR").value or ""))
+    if color is None:
+        return None
+    tolerance = _as_int(block.input("TOLERANCE").value, 40)
+    b, g, r = color
+    return (
+        (max(0, b - tolerance), max(0, g - tolerance), max(0, r - tolerance)),
+        (min(255, b + tolerance), min(255, g + tolerance), min(255, r + tolerance)),
+    )
+
+
 def _as_float(value: object, default: float) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -91,6 +101,30 @@ def _as_int(value: object, default: int) -> int:
     return default
 
 
+@lru_cache(maxsize=32)
+def _read_image(path: str, mtime_ns: int) -> np.ndarray | None:
+    """Decode an image once; ``mtime_ns`` makes a changed file load again."""
+    del mtime_ns
+    return cv2.imread(path, cv2.IMREAD_COLOR)
+
+
+def _match_image(block: Block, pin: str, region: np.ndarray) -> float:
+    """Best match of the image file named by ``pin`` within ``region`` (0..1)."""
+    path = os.path.expanduser(str(block.input(pin).value or ""))
+    if not path:
+        logger.debug("%s: no %s path", block.id, pin)
+        return 0.0
+    try:
+        template = _read_image(path, os.stat(path).st_mtime_ns)
+    except OSError:
+        logger.debug("%s: %s file not readable: %s", block.id, pin, path)
+        return 0.0
+    if template is None:
+        logger.debug("%s: could not decode %s image: %s", block.id, pin, path)
+        return 0.0
+    return float(template_match(region, template).score)  # ValueError if larger than region
+
+
 class CaptureInputProvider:
     """Grab one frame per cycle and drive capture/pixel-compare block output pins.
 
@@ -100,41 +134,28 @@ class CaptureInputProvider:
     One frame is grabbed per cycle and shared by every capture block in the
     graph; :attr:`_previous_image` is kept between cycles so ``diff`` and
     ``shape`` modes can compare against the previous frame.
-
-    Pass an instance as ``read_inputs`` to
-    :class:`input_automation.engine.ScanExecutor`; each cycle it grabs one
-    screen frame and writes every managed block's ``VALUE``/``Q`` output pins.
-
-    The backend is injectable, so tests run against
-    :class:`input_automation.capture.mock.MockCaptureBackend` with synthetic
-    frames -- no display, PipeWire, or mutter session needed. ``backend`` defaults
-    to the mock backend, so a bare :class:`ScanExecutor` works headless; pass a
-    real backend (e.g.
-    :class:`input_automation.capture.screencast.ScreencastBackend`) for live
-    screen capture. A backend failure or a malformed region/color spec yields
-    safe output values (``VALUE=0`` / ``Q=False``) with a debug log line and
-    never aborts a scan cycle.
     """
 
     # Block type names this provider manages; all of them consume captured frames.
     MANAGED_TYPES = frozenset({"CAPTURE", "PIXEL_COLOR", "REGION_COMPARE"})
 
     def __init__(self, *, backend: _FrameSource | None = None) -> None:
-        self._backend = backend or MockCaptureBackend()
+        self._backend = backend or LiveCapture()
         self._previous_image: np.ndarray | None = None
 
-    def close(self) -> None:
-        """Release the capture backend if it holds any releasable resources.
+    @property
+    def problems(self) -> list[str]:
+        """Human-readable reasons why the screen cannot be seen."""
+        error = getattr(self._backend, "error", None)
+        return [str(error)] if error else []
 
-        Symmetrical with :class:`input_automation.io.evdev.EvdevInputProvider`
-        and :class:`input_automation.io.uinput.UinputOutputProvider`, both of
-        which expose :meth:`close` so a scan loop can tear down cleanly on stop.
-        """
-        backend = getattr(self, "_backend", None)
-        closer = getattr(backend, "close", None)
-        if callable(closer):
+    def close(self) -> None:
+        """Stop capturing."""
+        self._previous_image = None
+        stop = getattr(self._backend, "stop", None)
+        if callable(stop):
             with contextlib.suppress(Exception):
-                closer()
+                stop()
 
     def __call__(self, graph: WireGraph) -> None:
         """Grab one frame per cycle and drive every managed block's output pins."""
@@ -286,28 +307,7 @@ class CaptureInputProvider:
 
     def _template_value(self, block: Block, region: np.ndarray) -> float:
         """Template-match score of the region vs the REFERENCE image file."""
-        template_path = str(block.input("REFERENCE").value or "")
-        if not template_path:
-            logger.debug("compare %s: template mode with no REFERENCE path", block.id)
-            return 0.0
-        if not os.path.isfile(template_path):
-            logger.debug(
-                "compare %s: REFERENCE file not readable: %s", block.id, template_path
-            )
-            return 0.0
-        template = cv2.imread(template_path, cv2.IMREAD_COLOR)
-        if template is None:
-            logger.debug(
-                "compare %s: could not decode REFERENCE image: %s",
-                block.id,
-                template_path,
-            )
-            return 0.0
-        try:
-            return float(template_match(region, template).score)
-        except ValueError as exc:  # template larger than region, etc.
-            logger.debug("compare %s: template match failed: %s", block.id, exc)
-            return 0.0
+        return _match_image(block, "REFERENCE", region)
 
     def _grab_frame(self) -> Frame | None:
         try:
@@ -331,7 +331,7 @@ class CaptureInputProvider:
             elif mode == "threshold":
                 value = float(region.mean() / 255.0)
             elif mode == "template":
-                value = self._template_match(region, block)
+                value = _match_image(block, "TEMPLATE", region)
             elif mode == "bar":
                 value = self._bar_fill_fraction(region, block)
             else:
@@ -356,57 +356,22 @@ class CaptureInputProvider:
         unit = str(block.input("UNIT").value or "pixels")
         if unit == "percent":
             frame_h, frame_w = image.shape[0], image.shape[1]
+            # Round the edges, not the size: x + w must not exceed the frame.
+            right = round((x + w) / 100.0 * frame_w)
+            bottom = round((y + h) / 100.0 * frame_h)
             x = round(x / 100.0 * frame_w)
             y = round(y / 100.0 * frame_h)
-            w = round(w / 100.0 * frame_w)
-            h = round(h / 100.0 * frame_h)
+            w, h = max(1, right - x), max(1, bottom - y)
         elif unit != "pixels":
             logger.debug("capture %s: unknown unit %r; treating as pixels", block.id, unit)
         return region_crop(image, x, y, w, h)  # ValueError if out of bounds / degenerate
 
     @staticmethod
-    def _template_match(region: np.ndarray, block: Block) -> float:
-        template_path = str(block.input("TEMPLATE").value or "")
-        if not template_path:
-            logger.debug("capture %s: template mode with no TEMPLATE path", block.id)
-            return 0.0
-        if not os.path.isfile(template_path):
-            logger.debug(
-                "capture %s: TEMPLATE file not readable: %s", block.id, template_path
-            )
-            return 0.0
-        template = cv2.imread(template_path, cv2.IMREAD_COLOR)
-        if template is None:
-            logger.debug(
-                "capture %s: could not decode TEMPLATE image: %s",
-                block.id,
-                template_path,
-            )
-            return 0.0
-        try:
-            return float(template_match(region, template).score)
-        except ValueError as exc:  # template larger than region, etc.
-            logger.debug("capture %s: template match failed: %s", block.id, exc)
-            return 0.0
-
-    @staticmethod
     def _bar_fill_fraction(region: np.ndarray, block: Block) -> float:
-        color = _parse_color(str(block.input("COLOR").value or ""))
-        if color is None:
-            return 0.0
-        tolerance = _as_int(block.input("TOLERANCE").value, 40)
-        b, g, r = color
-        lower = (max(0, b - tolerance), max(0, g - tolerance), max(0, r - tolerance))
-        upper = (min(255, b + tolerance), min(255, g + tolerance), min(255, r + tolerance))
-        return float(bar_fill_fraction(region, lower, upper))
+        bounds = _color_bounds(block)
+        return 0.0 if bounds is None else float(bar_fill_fraction(region, *bounds))
 
     @staticmethod
     def _color_fraction(region: np.ndarray, block: Block) -> float:
-        color = _parse_color(str(block.input("COLOR").value or ""))
-        if color is None:
-            return 0.0
-        tolerance = _as_int(block.input("TOLERANCE").value, 40)
-        b, g, r = color
-        lower = (max(0, b - tolerance), max(0, g - tolerance), max(0, r - tolerance))
-        upper = (min(255, b + tolerance), min(255, g + tolerance), min(255, r + tolerance))
-        return float(color_fraction(region, lower, upper))
+        bounds = _color_bounds(block)
+        return 0.0 if bounds is None else float(color_fraction(region, *bounds))

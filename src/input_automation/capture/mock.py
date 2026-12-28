@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import numpy as np
 
@@ -60,12 +60,12 @@ class MockCaptureBackend:
     def stop(self) -> None:
         self._running = False
 
-    def frames(self) -> Iterator[Frame]:
+    def read(self, timeout: float = 10.0) -> Frame:
+        """The next frame of a started capture, paced by ``fps``."""
         if not self._running:
             raise RuntimeError("capture backend not started")
-        while self._running:
-            yield self._make_frame()
-            time.sleep(self._interval)
+        time.sleep(min(self._interval, timeout))
+        return self._make_frame()
 
     def grab(self, timeout: float = 10.0) -> Frame:
         """One frame without the generator loop (``timeout`` is accepted

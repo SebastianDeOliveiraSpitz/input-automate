@@ -1,14 +1,7 @@
-"""Screen capture abstraction.
-
-Every backend yields ``Frame`` objects (BGR numpy images) through the same
-protocol, so the analysis layer and trigger engine never care where frames
-come from. Headless tests use :class:`input_automation.capture.mock.MockCaptureBackend`.
-"""
+"""Screen capture abstraction: every backend delivers BGR ``Frame`` objects."""
 
 from __future__ import annotations
 
-import time
-from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -38,18 +31,16 @@ class Frame:
 
 
 class CaptureBackend(Protocol):
-    """A source of consecutive screen frames."""
+    """A source of screen frames."""
 
     def start(self) -> None: ...
 
     def stop(self) -> None: ...
 
-    def grab(self, timeout: float = 10.0) -> Frame: ...
-
-    def frames(self) -> Iterator[Frame]:
-        """Yield frames until :meth:`stop` is called (blocking)."""
+    def read(self, timeout: float = 10.0) -> Frame:
+        """The next frame of a started capture; TimeoutError if none arrives."""
         ...
 
-
-def monotonic_ts() -> float:
-    return time.monotonic()
+    def grab(self, timeout: float = 10.0) -> Frame:
+        """One frame, starting and stopping the capture around it."""
+        ...

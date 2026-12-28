@@ -23,13 +23,14 @@ class InputBlock(Block):
 
     Pins:
 
-    - ``DEVICE`` (string, in) -- evdev device path, e.g. ``"/dev/input/event0"``
+    - ``DEVICE`` (string, in) -- device name, device path such as
+      ``"/dev/input/event0"``, or empty for any device
     - ``CODE`` (string, in) -- evdev code name, e.g. ``"KEY_Q"``, ``"BTN_LEFT"``,
       ``"ABS_X"`` (resolved by :func:`input_automation.io.evdev.resolve_evdev_code`)
     - ``Q`` (bool, out) -- true while the key/button is down, or while the
       axis value is nonzero
-    - ``VALUE`` (int, out) -- raw evdev value (1/0 for keys and buttons, axis
-      position for absolute axes)
+    - ``VALUE`` (int, out) -- 1/0 for keys and buttons, the position of
+      absolute axes, the movement since the last cycle for relative axes
 
     The block never touches evdev. An IO provider writes ``Q`` and ``VALUE``
     before each cycle; :meth:`evaluate` is a pass-through.
@@ -55,14 +56,15 @@ class OutputBlock(Block):
 
     Pins:
 
-    - ``DEVICE`` (string, in) -- virtual uinput device name, e.g.
-      ``"out-keyboard"``
+    - ``DEVICE`` (string, in) -- virtual uinput device name; empty for the
+      default ``"virtual-keyboard"``
     - ``CODE`` (string, in) -- evdev code name, e.g. ``"KEY_Q"``,
       ``"BTN_LEFT"``, ``"ABS_X"`` (resolved by
       :func:`input_automation.io.evdev.resolve_evdev_code`)
     - ``Q`` (bool, in) -- state to write: true asserts, false deasserts
-    - ``VALUE`` (int, in) -- raw evdev value emitted while Q is true
-      (1/0 for keys and buttons, axis position for absolute axes; default 1)
+    - ``VALUE`` (int, in) -- position of absolute axes (0..255) while Q is
+      true, or movement per cycle for relative axes such as ``"REL_WHEEL"``;
+      leave it at 1 for keys and buttons
 
     The block never touches uinput. An IO write provider
     (:class:`input_automation.io.uinput.UinputOutputProvider`) reads ``Q``
