@@ -41,7 +41,8 @@ group, which lets **every program you run** read all input devices.
 ## The editor
 
 ```bash
-input-automation gui [project.yaml]
+input-automation                      # open the editor
+input-automation gui [project.yaml]   # open it with a project
 ```
 
 ![The editor with a running project](docs/editor.png)

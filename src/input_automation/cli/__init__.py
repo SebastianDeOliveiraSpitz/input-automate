@@ -56,8 +56,9 @@ def _print_version(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     version: bool | None = typer.Option(
         None,
         "--version",
@@ -71,13 +72,18 @@ def main(
         help="Enable debug logging to console (stderr) for troubleshooting.",
     ),
 ) -> None:
-    """Automate inputs on Linux (Wayland) with device- and vision-driven macros."""
+    """Automate inputs on Linux (Wayland) with device- and vision-driven macros.
+
+    Opens the GUI when no command is given.
+    """
     if verbose:
         logging.basicConfig(
             level=logging.DEBUG,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
             stream=sys.stderr,
         )
+    if ctx.invoked_subcommand is None:
+        gui()
 
 
 @app.command("list-devices")
